@@ -73,6 +73,43 @@ class AdminRepository:
         result = await self.session.execute(query)
         return list(result.scalars().all())
 
+    async def get_incidents(
+        self,
+        review_status: str | None = None,
+        lifecycle_status: str | None = None,
+        category_id: uuid.UUID | None = None,
+        reporter_id: uuid.UUID | None = None,
+        search_query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Incident]:
+        query = (
+            select(Incident)
+            .options(selectinload(Incident.media))
+            .order_by(Incident.reported_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        if review_status:
+            query = query.where(Incident.review_status == review_status)
+        if lifecycle_status:
+            query = query.where(Incident.lifecycle_status == lifecycle_status)
+        if category_id:
+            query = query.where(Incident.category_id == category_id)
+        if reporter_id:
+            query = query.where(Incident.reporter_id == reporter_id)
+        if search_query:
+            term = f"%{search_query.lower()}%"
+            query = query.where(
+                or_(
+                    func.lower(Incident.title).like(term),
+                    func.lower(Incident.description).like(term),
+                    func.lower(Incident.place_label).like(term),
+                )
+            )
+        result = await self.session.execute(query)
+        return list(result.scalars().all())
+
     async def get_flags(
         self,
         flag_type: str | None = None,

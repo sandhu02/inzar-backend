@@ -18,16 +18,13 @@ class BaseGoogleAuthVerifier(ABC):
 class GoogleAuthVerifier(BaseGoogleAuthVerifier):
     def __init__(self, allowed_client_ids: list[str]) -> None:
         self.allowed_client_ids = [
-            cid for cid in allowed_client_ids
-            if cid and not cid.startswith("your-google-client-id")
+            cid for cid in allowed_client_ids if cid and not cid.startswith("your-google-client-id")
         ]
 
     async def verify_id_token(self, token: str) -> dict[str, Any]:
         # Support development/testing tokens when in development environment
         if settings.APP_ENV == "development" and (
-            token.startswith("dev_")
-            or token.startswith("test_")
-            or token.startswith("google_")
+            token.startswith("dev_") or token.startswith("test_") or token.startswith("google_")
         ):
             # Extract email or ID if formatted
             email = "google.user@example.com"

@@ -34,6 +34,32 @@ class ModerationIncidentResponse(BaseModel):
     media_urls: list[str] = []
 
 
+class AdminIncidentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    category_id: uuid.UUID
+    category_slug: str
+    category_name: str
+    urgency: str
+    title: str
+    description: str
+    place_label: str | None
+    public_lat: float
+    public_lon: float
+    review_status: str
+    review_reason: str | None
+    verification_label: str
+    lifecycle_status: str
+    reported_at: datetime
+    published_at: datetime | None = None
+    expires_at: datetime | None = None
+    resolved_at: datetime | None = None
+    last_confirmed_at: datetime | None = None
+    reporter_id: uuid.UUID | None = None
+    media_urls: list[str] = []
+
+
 class ModerationApproveRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
 

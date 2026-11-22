@@ -166,6 +166,7 @@ Unregisters push device token.
 
 ## 6. Admin & Moderation
 
+- `GET /api/v1/admin/incidents`: Filter, search, and list all incidents across all review and lifecycle statuses.
 - `GET /api/v1/admin/moderation/queue`: Moderation review queue.
 - `POST /api/v1/admin/moderation/{id}/approve`: Approve report -> published.
 - `POST /api/v1/admin/moderation/{id}/reject`: Reject report with mandatory reason.

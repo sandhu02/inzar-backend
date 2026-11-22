@@ -12,6 +12,7 @@ from app.modules.admin.models import AuditLog
 from app.modules.admin.repository import AdminRepository
 from app.modules.admin.schemas import (
     AdminFlagListItemResponse,
+    AdminIncidentResponse,
     AdminJobItemResponse,
     AdminStatsOverviewResponse,
     AdminUserListItemResponse,
@@ -104,6 +105,61 @@ class AdminService:
                     review_status=inc.review_status,
                     review_reason=inc.review_reason,
                     reported_at=inc.reported_at,
+                    media_urls=media_urls,
+                )
+            )
+        return results
+
+    async def get_incidents(
+        self,
+        review_status: str | None = None,
+        lifecycle_status: str | None = None,
+        category_id: uuid.UUID | None = None,
+        reporter_id: uuid.UUID | None = None,
+        search_query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[AdminIncidentResponse]:
+        incidents = await self.repo.get_incidents(
+            review_status=review_status,
+            lifecycle_status=lifecycle_status,
+            category_id=category_id,
+            reporter_id=reporter_id,
+            search_query=search_query,
+            limit=limit,
+            offset=offset,
+        )
+
+        results: list[AdminIncidentResponse] = []
+        for inc in incidents:
+            cat = await self.category_service.get_category_by_id(inc.category_id)
+            cat_name = cat.name if cat else "Unknown"
+            cat_slug = cat.slug if cat else "unknown"
+            cat_urgency = cat.urgency if cat else "routine"
+            media_urls = [m.secure_url for m in inc.media] if inc.media else []
+
+            results.append(
+                AdminIncidentResponse(
+                    id=inc.id,
+                    category_id=inc.category_id,
+                    category_slug=cat_slug,
+                    category_name=cat_name,
+                    urgency=cat_urgency,
+                    title=inc.title,
+                    description=inc.description,
+                    place_label=inc.place_label,
+                    public_lat=inc.public_lat,
+                    public_lon=inc.public_lon,
+                    review_status=inc.review_status,
+                    review_reason=inc.review_reason,
+                    verification_label=inc.verification_label,
+                    lifecycle_status=inc.lifecycle_status,
+                    reported_at=inc.reported_at,
+                    published_at=inc.published_at,
+                    expires_at=inc.expires_at,
+                    resolved_at=inc.resolved_at,
+                    last_confirmed_at=inc.last_confirmed_at,
+                    reporter_id=inc.reporter_id,
                     media_urls=media_urls,
                 )
             )

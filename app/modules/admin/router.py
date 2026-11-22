@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.modules.admin.schemas import (
     AdminFlagListItemResponse,
+    AdminIncidentResponse,
     AdminJobItemResponse,
     AdminStatsOverviewResponse,
     AdminUserListItemResponse,
@@ -20,6 +21,37 @@ from app.modules.auth.dependencies import require_admin, require_moderator
 from app.modules.users.models import User
 
 admin_router = APIRouter(prefix="/admin", tags=["Admin"])
+
+
+# Incident Management
+@admin_router.get(
+    "/incidents",
+    response_model=list[AdminIncidentResponse],
+    summary="List and filter all incidents across all statuses",
+)
+async def list_admin_incidents(
+    review_status: str | None = Query(default=None, description="Filter by review status"),
+    lifecycle_status: str | None = Query(default=None, description="Filter by lifecycle status"),
+    category_id: uuid.UUID | None = Query(default=None, description="Filter by category ID"),
+    reporter_id: uuid.UUID | None = Query(default=None, description="Filter by reporter user ID"),
+    query: str | None = Query(
+        default=None, description="Search term across title, description, or place_label"
+    ),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    moderator: User = Depends(require_moderator),
+    db: AsyncSession = Depends(get_db),
+) -> list[AdminIncidentResponse]:
+    service = AdminService(db)
+    return await service.get_incidents(
+        review_status=review_status,
+        lifecycle_status=lifecycle_status,
+        category_id=category_id,
+        reporter_id=reporter_id,
+        search_query=query,
+        limit=limit,
+        offset=offset,
+    )
 
 
 # Moderation Queue

@@ -43,4 +43,3 @@ class AuditService:
             limit=limit,
             offset=offset,
         )
-
