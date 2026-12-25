@@ -1,9 +1,12 @@
+import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings as app_settings
 from app.core.errors import (
     BadRequestError,
     ConflictError,
@@ -15,6 +18,7 @@ from app.core.errors import (
 from app.core.geo import fuzz_coordinates, haversine_distance_m, validate_bbox, validate_coordinates
 from app.integrations.cloudinary.service import BaseCloudinaryService, get_cloudinary_service
 from app.jobs.queue import JobQueue
+from app.modules.categories.models import Category
 from app.modules.categories.service import CategoryService
 from app.modules.incidents.models import Incident
 from app.modules.incidents.repository import IncidentRepository
@@ -32,10 +36,32 @@ from app.modules.incidents.schemas import (
     IncidentSubmissionResponse,
     MediaConfirmRequest,
     MediaConfirmResponse,
+    MediaUploadParamsResponse,
     ReporterIncidentResponse,
 )
 from app.modules.settings.service import SettingsService
 from app.modules.users.models import User
+
+STAFF_ROLES = ("admin", "moderator")
+LIVE_LIFECYCLES = ("active", "stale")
+
+
+logger = logging.getLogger("inzar.incidents")
+
+
+@dataclass(frozen=True)
+class LifecycleSweepResult:
+    expired: int
+    stale: int
+    reactivated: int
+
+
+def _age_minutes(since: datetime, now: datetime) -> int:
+    return max(0, int((now - since).total_seconds() / 60))
+
+
+def _is_staff(user: User | None) -> bool:
+    return user is not None and user.role in STAFF_ROLES
 
 
 class IncidentService:
@@ -63,6 +89,37 @@ class IncidentService:
         self, incident: Incident, updates: dict[str, Any]
     ) -> Incident:
         return await self.repo.update(incident, updates)
+
+    async def _categories_by_id(self) -> dict[uuid.UUID, Category]:
+        """All categories (inactive too: old reports can use them), loaded once per call."""
+        return {c.id: c for c in await self.category_service.list_all_categories()}
+
+    def _require_reporter(self, incident: Incident, user: User, action: str) -> None:
+        if incident.reporter_id != user.id and not _is_staff(user):
+            raise ForbiddenError(
+                code="forbidden", message=f"Cannot {action} another user's report."
+            )
+
+    async def delete_unpublished(self, incident_id: uuid.UUID, reporter: User) -> None:
+        """The reporter discards a report that never went live: its photo never
+        arrived, or it was not approved. Live reports stay (others rely on them)."""
+        incident = await self.get_incident_by_id(incident_id, include_media=True)
+        self._require_reporter(incident, reporter, "delete")
+        if incident.review_status not in ("awaiting_media", "rejected"):
+            raise ConflictError(
+                code="incident_not_deletable",
+                message="Only a report that is not live can be deleted.",
+            )
+        public_ids = [m.cloudinary_public_id for m in incident.media]
+        await self.repo.delete(incident)
+        await self.session.commit()
+        for public_id in public_ids:
+            try:
+                await self.cloudinary.delete_asset(public_id)
+            except Exception:  # the photo is unreachable now either way
+                logger.warning("Could not delete Cloudinary asset %s", public_id)
+
+    # ------------------------------------------------------------------ submit
 
     async def submit_incident(
         self,
@@ -143,6 +200,26 @@ class IncidentService:
             upload_params=upload_params,
         )
 
+    async def get_upload_params(
+        self, incident_id: uuid.UUID, reporter: User
+    ) -> MediaUploadParamsResponse:
+        """New signed upload parameters for a report still waiting for its photo.
+
+        Signatures expire after an hour, so an upload retried later (for example
+        after the app restarted) needs fresh ones."""
+        incident = await self.get_incident_by_id(incident_id)
+        self._require_reporter(incident, reporter, "upload a photo for")
+        if incident.review_status != "awaiting_media":
+            raise ConflictError(
+                code="photo_not_expected",
+                message="This report is not waiting for a photo.",
+            )
+        return MediaUploadParamsResponse(
+            incident_id=incident.id,
+            review_status=incident.review_status,
+            upload_params=self.cloudinary.generate_upload_signature(incident.id),
+        )
+
     async def confirm_media(
         self,
         incident_id: uuid.UUID,
@@ -153,14 +230,16 @@ class IncidentService:
         if not incident:
             raise NotFoundError(code="incident_not_found", message="Incident not found.")
 
-        # Reporter access check
-        if incident.reporter_id != reporter.id and reporter.role not in ["admin", "moderator"]:
-            raise ForbiddenError(
-                code="forbidden", message="Cannot confirm media for another user's report."
-            )
+        self._require_reporter(incident, reporter, "confirm media for")
 
-        # Idempotency: if already confirmed
-        if incident.review_status in ["checking", "published", "needs_review"]:
+        # Idempotency: the photo was already confirmed (e.g. the app retried
+        # after losing the first response).
+        if incident.review_status in (
+            "checking",
+            "published",
+            "needs_review",
+            "review_unavailable",
+        ):
             existing_media = incident.media[0] if incident.media else None
             media_id = existing_media.id if existing_media else uuid.uuid4()
             return MediaConfirmResponse(
@@ -169,12 +248,33 @@ class IncidentService:
                 media_id=media_id,
             )
 
+        if incident.review_status != "awaiting_media":
+            # A rejected report takes a new photo only through /resubmit.
+            raise ConflictError(
+                code="photo_not_expected",
+                message="This report is not waiting for a photo.",
+            )
+
         # Verify asset with Cloudinary
         asset_info = await self.cloudinary.verify_asset(data.cloudinary_public_id)
         if not asset_info:
             raise BadRequestError(
                 code="media_verification_failed",
                 message="Cloudinary asset could not be verified or does not exist.",
+            )
+
+        # Only accept an asset uploaded with this report's signed parameters,
+        # never someone else's photo. Accounts with fixed folders put the folder
+        # in the public id; accounts with dynamic folders report it as the
+        # asset's folder instead.
+        expected_folder = f"{app_settings.CLOUDINARY_UPLOAD_FOLDER}/{incident.id}"
+        in_report_folder = data.cloudinary_public_id.startswith(f"{expected_folder}/") or (
+            asset_info.get("asset_folder") == expected_folder
+        )
+        if not in_report_folder:
+            raise BadRequestError(
+                code="media_not_for_incident",
+                message="The uploaded photo does not belong to this report.",
             )
 
         media = await self.repo.create_media(
@@ -207,10 +307,11 @@ class IncidentService:
             media_id=media.id,
         )
 
-    async def get_incident_status(self, incident_id: uuid.UUID) -> IncidentStatusResponse:
-        incident = await self.repo.get_by_id(incident_id)
-        if not incident:
-            raise NotFoundError(code="incident_not_found", message="Incident not found.")
+    async def get_incident_status(
+        self, incident_id: uuid.UUID, viewer: User
+    ) -> IncidentStatusResponse:
+        incident = await self.get_incident_by_id(incident_id)
+        self._require_reporter(incident, viewer, "check the status of")
 
         return IncidentStatusResponse(
             id=incident.id,
@@ -227,9 +328,7 @@ class IncidentService:
         reporter: User,
         data: IncidentResubmitRequest,
     ) -> IncidentResubmitResponse:
-        incident = await self.repo.get_by_id(incident_id)
-        if not incident:
-            raise NotFoundError(code="incident_not_found", message="Incident not found.")
+        incident = await self.get_incident_by_id(incident_id)
 
         if incident.reporter_id != reporter.id and reporter.role != "admin":
             raise ForbiddenError(code="forbidden", message="Cannot resubmit another user's report.")
@@ -243,10 +342,25 @@ class IncidentService:
         updates: dict[str, Any] = {
             "review_status": "awaiting_media",
             "review_reason": None,
+            "verification_label": "none",
         }
+        if data.category_id and data.category_id != incident.category_id:
+            category = await self.category_service.get_category_by_id(data.category_id)
+            if not category.is_active:
+                raise BadRequestError(
+                    code="category_inactive",
+                    message="Selected category is currently inactive.",
+                )
+            updates["category_id"] = category.id
         if data.title:
             updates["title"] = data.title
         if data.description:
+            settings = await self.settings_service.get_global_settings()
+            if len(data.description) > settings.max_description_length:
+                raise BadRequestError(
+                    code="description_too_long",
+                    message=f"Description exceeds maximum length of {settings.max_description_length} characters.",
+                )
             updates["description"] = data.description
 
         await self.repo.update(incident, updates)
@@ -259,6 +373,8 @@ class IncidentService:
             review_status="awaiting_media",
             upload_params=upload_params,
         )
+
+    # ------------------------------------------------------------------ reads
 
     async def list_my_incidents(
         self,
@@ -273,14 +389,18 @@ class IncidentService:
             limit=limit,
             offset=offset,
         )
+        categories = await self._categories_by_id()
+        now = datetime.now(UTC)
 
         results: list[ReporterIncidentResponse] = []
         for inc in incidents:
+            category = categories.get(inc.category_id)
             media_url = inc.media[0].secure_url if inc.media else None
             results.append(
                 ReporterIncidentResponse(
                     id=inc.id,
                     category_id=inc.category_id,
+                    category_slug=category.slug if category else "other_hazard",
                     title=inc.title,
                     description=inc.description,
                     latitude=inc.public_lat,
@@ -292,31 +412,74 @@ class IncidentService:
                     lifecycle_status=inc.lifecycle_status,
                     reported_at=inc.reported_at,
                     published_at=inc.published_at,
+                    resolved_at=inc.resolved_at,
+                    age_minutes=_age_minutes(inc.reported_at, now),
                     media_url=media_url,
                 )
             )
         return results
+
+    async def count_my_incidents(self, reporter: User) -> int:
+        return await self.repo.count_by_reporter(reporter.id)
+
+    async def count_reports_by(self, user_id: uuid.UUID) -> int:
+        return await self.repo.count_by_reporter(user_id)
+
+    async def count_flags_by(self, user_id: uuid.UUID) -> int:
+        return await self.repo.count_flags_by_user(user_id)
+
+    async def export_reports(self, reporter_id: uuid.UUID, limit: int) -> list[dict[str, Any]]:
+        """A user's reports for their data export. Locations are the approximate
+        public positions, never the exact ones."""
+        incidents = await self.repo.list_by_reporter(reporter_id=reporter_id, limit=limit)
+        categories = await self._categories_by_id()
+        reports: list[dict[str, Any]] = []
+        for inc in incidents:
+            category = categories.get(inc.category_id)
+            reports.append(
+                {
+                    "id": str(inc.id),
+                    "category": category.slug if category else None,
+                    "title": inc.title,
+                    "description": inc.description,
+                    "approximate_latitude": inc.public_lat,
+                    "approximate_longitude": inc.public_lon,
+                    "place_label": inc.place_label,
+                    "review_status": inc.review_status,
+                    "review_reason": inc.review_reason,
+                    "verification_label": inc.verification_label,
+                    "lifecycle_status": inc.lifecycle_status,
+                    "reported_at": inc.reported_at.isoformat(),
+                    "published_at": inc.published_at.isoformat() if inc.published_at else None,
+                    "resolved_at": inc.resolved_at.isoformat() if inc.resolved_at else None,
+                    "photos": [m.secure_url for m in inc.media],
+                }
+            )
+        return reports
 
     async def get_public_incident_details(
         self,
         incident_id: uuid.UUID,
         client_lat: float | None = None,
         client_lon: float | None = None,
+        viewer: User | None = None,
     ) -> IncidentPublicDetailResponse:
         incident = await self.repo.get_by_id(incident_id, include_media=True)
         if not incident:
             raise NotFoundError(code="incident_not_found", message="Incident not found.")
 
-        # If incident has expired or was removed
-        if incident.lifecycle_status == "expired":
-            raise GoneError(code="incident_expired", message="This incident has expired.")
-        if incident.review_status != "published":
-            raise NotFoundError(
-                code="incident_not_found", message="Incident not found or unpublished."
-            )
+        is_mine = viewer is not None and incident.reporter_id == viewer.id
+        # The reporter (and moderators) can open the report in any state, e.g.
+        # to see why it was not approved. Everyone else sees live reports only.
+        if not (is_mine or _is_staff(viewer)):
+            if incident.review_status != "published":
+                raise NotFoundError(
+                    code="incident_not_found", message="Incident not found or unpublished."
+                )
+            if incident.lifecycle_status == "expired":
+                raise GoneError(code="incident_expired", message="This incident has expired.")
 
         now = datetime.now(UTC)
-        age_minutes = max(0, int((now - incident.reported_at).total_seconds() / 60))
 
         distance_m = None
         if client_lat is not None and client_lon is not None:
@@ -327,11 +490,14 @@ class IncidentService:
                 1,
             )
 
+        category = (await self._categories_by_id()).get(incident.category_id)
         media_url = incident.media[0].secure_url if incident.media else None
+        my_flags = await self.repo.list_user_flag_types(incident.id, viewer.id) if viewer else []
 
         return IncidentPublicDetailResponse(
             id=incident.id,
             category_id=incident.category_id,
+            category_slug=category.slug if category else "other_hazard",
             title=incident.title,
             description=incident.description,
             latitude=incident.public_lat,
@@ -344,9 +510,39 @@ class IncidentService:
             published_at=incident.published_at,
             last_confirmed_at=incident.last_confirmed_at,
             resolved_at=incident.resolved_at,
-            age_minutes=age_minutes,
+            age_minutes=_age_minutes(incident.reported_at, now),
             distance_m=distance_m,
             media_url=media_url,
+            confirm_count=await self.repo.count_confirmers(incident.id),
+            is_mine=is_mine,
+            my_flags=my_flags,
+            review_reason=(incident.review_reason if (is_mine or _is_staff(viewer)) else None),
+        )
+
+    def _map_item(
+        self,
+        incident: Incident,
+        category: Category | None,
+        now: datetime,
+        distance_m: float | None,
+    ) -> IncidentMapItemResponse:
+        return IncidentMapItemResponse(
+            id=incident.id,
+            category_id=incident.category_id,
+            category_slug=category.slug if category else "other_hazard",
+            title=incident.title,
+            description=incident.description,
+            latitude=incident.public_lat,
+            longitude=incident.public_lon,
+            place_label=incident.place_label,
+            urgency=category.urgency if category else "routine",
+            age_minutes=_age_minutes(incident.reported_at, now),
+            reported_at=incident.reported_at,
+            distance_m=round(distance_m, 1) if distance_m is not None else None,
+            verification_label=incident.verification_label,
+            lifecycle_status=incident.lifecycle_status,
+            last_confirmed_at=incident.last_confirmed_at,
+            media_thumbnail_url=incident.media[0].secure_url if incident.media else None,
         )
 
     async def search_map_incidents(
@@ -383,26 +579,22 @@ class IncidentService:
                 limit=limit,
                 offset=offset,
             )
+            categories = await self._categories_by_id()
+            distance_origin = (
+                (center_lat, center_lon)
+                if center_lat is not None and center_lon is not None
+                else None
+            )
             items: list[IncidentMapItemResponse] = []
             for inc in incidents:
-                cat = await self.category_service.get_category_by_id(inc.category_id)
-                age = max(0, int((now - inc.reported_at).total_seconds() / 60))
-                thumb = inc.media[0].secure_url if inc.media else None
-                items.append(
-                    IncidentMapItemResponse(
-                        id=inc.id,
-                        category_id=inc.category_id,
-                        title=inc.title,
-                        latitude=inc.public_lat,
-                        longitude=inc.public_lon,
-                        place_label=inc.place_label,
-                        urgency=cat.urgency,
-                        age_minutes=age,
-                        distance_m=None,
-                        verification_label=inc.verification_label,
-                        media_thumbnail_url=thumb,
+                distance = (
+                    haversine_distance_m(
+                        distance_origin[0], distance_origin[1], inc.public_lat, inc.public_lon
                     )
+                    if distance_origin
+                    else None
                 )
+                items.append(self._map_item(inc, categories.get(inc.category_id), now, distance))
             return items
 
         # 2. Center + Radius query
@@ -421,6 +613,7 @@ class IncidentService:
                 center_lat=center_lat,
                 center_lon=center_lon,
                 radius_meters=radius_meters,
+                category_id=category_id,
             )
             return [IncidentClusterResponse.model_validate(c) for c in clusters_raw]
 
@@ -432,28 +625,13 @@ class IncidentService:
             limit=limit,
             offset=offset,
         )
+        categories = await self._categories_by_id()
+        return [
+            self._map_item(inc, categories.get(inc.category_id), now, dist_m)
+            for inc, dist_m in pairs
+        ]
 
-        map_items: list[IncidentMapItemResponse] = []
-        for inc, dist_m in pairs:
-            cat = await self.category_service.get_category_by_id(inc.category_id)
-            age = max(0, int((now - inc.reported_at).total_seconds() / 60))
-            thumb = inc.media[0].secure_url if inc.media else None
-            map_items.append(
-                IncidentMapItemResponse(
-                    id=inc.id,
-                    category_id=inc.category_id,
-                    title=inc.title,
-                    latitude=inc.public_lat,
-                    longitude=inc.public_lon,
-                    place_label=inc.place_label,
-                    urgency=cat.urgency,
-                    age_minutes=age,
-                    distance_m=round(dist_m, 1),
-                    verification_label=inc.verification_label,
-                    media_thumbnail_url=thumb,
-                )
-            )
-        return map_items
+    # ------------------------------------------------------------------ community
 
     async def submit_flag(
         self,
@@ -461,9 +639,22 @@ class IncidentService:
         user: User,
         data: IncidentFlagCreate,
     ) -> IncidentFlagResponse:
-        incident = await self.repo.get_by_id(incident_id)
-        if not incident:
-            raise NotFoundError(code="incident_not_found", message="Incident not found.")
+        incident = await self.get_incident_by_id(incident_id)
+
+        if (
+            incident.review_status != "published"
+            or incident.lifecycle_status not in LIVE_LIFECYCLES
+        ):
+            raise BadRequestError(
+                code="incident_not_active",
+                message="This report is no longer active.",
+            )
+
+        if incident.reporter_id == user.id:
+            raise BadRequestError(
+                code="cannot_flag_own_report",
+                message="You can't flag your own report. To close it, mark it resolved.",
+            )
 
         existing = await self.repo.get_flag(
             incident_id=incident_id,
@@ -486,8 +677,9 @@ class IncidentService:
         settings = await self.settings_service.get_global_settings()
         now = datetime.now(UTC)
 
-        # Abuse/Incorrect flag handling
-        if data.type in ["abuse", "incorrect"]:
+        if data.type in ("abuse", "incorrect"):
+            # Enough distinct people doubting a report hides it until a
+            # moderator checks it.
             count = await self.repo.count_abuse_or_incorrect_flags(incident_id)
             if count >= settings.abuse_flag_hide_threshold:
                 await self.repo.update(
@@ -498,28 +690,36 @@ class IncidentService:
                     },
                 )
 
-        # Community resolve threshold handling
         elif data.type == "resolved":
             count = await self.repo.count_flags_by_type(incident_id, "resolved")
             category = await self.category_service.get_category_by_id(incident.category_id)
             if count >= category.resolve_flag_threshold:
                 await self.repo.update(
                     incident,
-                    {
-                        "lifecycle_status": "resolved",
-                        "resolved_at": now,
-                    },
+                    {"lifecycle_status": "resolved", "resolved_at": now},
+                )
+                await self.queue.enqueue(
+                    job_type="fanout_alerts",
+                    payload={"incident_id": str(incident.id), "kind": "resolved"},
                 )
 
-        # Corroboration update
-        await self.repo.update(
-            incident,
-            {
+        elif data.type == "confirm":
+            # Someone else can see it too: the report is still current.
+            category = await self.category_service.get_category_by_id(incident.category_id)
+            confirmations = await self.repo.count_confirmers(incident_id)
+            updates: dict[str, Any] = {
                 "last_confirmed_at": now,
-                "verification_label": "community_corroborated",
-            },
-        )
+                "lifecycle_status": "active",
+            }
+            # Don't let a report people are still confirming expire under them.
+            still_relevant_until = now + timedelta(minutes=category.stale_after_minutes)
+            if incident.expires_at is None or incident.expires_at < still_relevant_until:
+                updates["expires_at"] = still_relevant_until
+            if confirmations >= settings.corroboration_threshold:
+                updates["verification_label"] = "community_corroborated"
+            await self.repo.update(incident, updates)
 
+        confirm_count = await self.repo.count_confirmers(incident_id)
         await self.session.commit()
 
         return IncidentFlagResponse(
@@ -527,6 +727,9 @@ class IncidentService:
             incident_id=flag.incident_id,
             type=flag.type,
             created_at=flag.created_at,
+            verification_label=incident.verification_label,
+            lifecycle_status=incident.lifecycle_status,
+            confirm_count=confirm_count,
         )
 
     async def resolve_by_reporter(
@@ -534,13 +737,25 @@ class IncidentService:
         incident_id: uuid.UUID,
         user: User,
     ) -> IncidentResolveResponse:
-        incident = await self.repo.get_by_id(incident_id)
-        if not incident:
-            raise NotFoundError(code="incident_not_found", message="Incident not found.")
+        incident = await self.get_incident_by_id(incident_id)
 
-        if incident.reporter_id != user.id and user.role not in ["admin", "moderator"]:
+        if incident.reporter_id != user.id and not _is_staff(user):
             raise ForbiddenError(
                 code="forbidden", message="Only the reporter or admin can resolve this incident."
+            )
+
+        if incident.lifecycle_status == "resolved" and incident.resolved_at is not None:
+            # Already resolved: answer the same way again.
+            return IncidentResolveResponse(
+                incident_id=incident.id,
+                lifecycle_status="resolved",
+                resolved_at=incident.resolved_at,
+            )
+
+        if incident.review_status != "published" or incident.lifecycle_status == "expired":
+            raise BadRequestError(
+                code="incident_not_active",
+                message="Only a live report can be marked resolved.",
             )
 
         now = datetime.now(UTC)
@@ -551,6 +766,11 @@ class IncidentService:
                 "resolved_at": now,
             },
         )
+        # Tell the people who were alerted about it.
+        await self.queue.enqueue(
+            job_type="fanout_alerts",
+            payload={"incident_id": str(incident.id), "kind": "resolved"},
+        )
         await self.session.commit()
 
         return IncidentResolveResponse(
@@ -559,12 +779,14 @@ class IncidentService:
             resolved_at=now,
         )
 
-    async def run_lifecycle_sweep(self) -> int:
-        """Mark expired incidents."""
+    # ------------------------------------------------------------------ lifecycle
+
+    async def run_lifecycle_sweep(self) -> LifecycleSweepResult:
+        """Expire reports past their time, mark unconfirmed ones stale, and make
+        recently confirmed stale ones active again."""
         now = datetime.now(UTC)
-        expired = await self.repo.get_expired_incidents(now)
-        for inc in expired:
-            await self.repo.update(inc, {"lifecycle_status": "expired"})
-        if expired:
-            await self.session.commit()
-        return len(expired)
+        expired = await self.repo.expire_due(now)
+        stale = await self.repo.mark_stale(now)
+        reactivated = await self.repo.reactivate_confirmed(now)
+        await self.session.commit()
+        return LifecycleSweepResult(expired=expired, stale=stale, reactivated=reactivated)

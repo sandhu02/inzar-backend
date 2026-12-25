@@ -77,11 +77,13 @@ class JobQueue:
         )
         await self.session.flush()
 
-    async def fail_job(self, job_id: uuid.UUID, error_message: str) -> None:
+    async def fail_job(self, job_id: uuid.UUID, error_message: str) -> str | None:
+        """Record a failure. Returns the job's new status: "queued" when it will be
+        retried, "dead_letter" when it has no attempts left, None if it's gone."""
         result = await self.session.execute(select(Job).where(Job.id == job_id))
         job = result.scalar_one_or_none()
         if not job:
-            return
+            return None
 
         now = datetime.datetime.now(UTC)
         job.last_error = error_message[:2000]
@@ -99,3 +101,13 @@ class JobQueue:
             job.locked_by = None
 
         await self.session.flush()
+        return job.status
+
+    async def has_pending(self, job_type: str) -> bool:
+        """Whether a job of this type is queued or running."""
+        result = await self.session.execute(
+            select(Job.id)
+            .where((Job.type == job_type) & (Job.status.in_(["queued", "running"])))
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None

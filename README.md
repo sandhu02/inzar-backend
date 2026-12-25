@@ -7,8 +7,8 @@ Inzar enables community-driven incident reporting with map-first discovery, mult
 
 ## Requirements
 - Python 3.12+ (managed with `uv`)
-- PostgreSQL with PostGIS extension (or Docker for local development)
-- Docker & Docker Compose (optional for local DB & containers)
+- A Neon project (PostgreSQL with PostGIS) and the Neon CLI (`npm i -g neon@latest`)
+- Docker & Docker Compose (optional, to run the API and worker in containers)
 
 ## Setup & Installation
 
@@ -22,14 +22,19 @@ Inzar enables community-driven incident reporting with map-first discovery, mult
    uv sync --extra dev
    ```
 
-3. **Start local PostGIS database with Docker:**
+3. **Connect to Neon** (project `curly-lab-70654836`; branches `production`, `dev`, `test`):
    ```bash
-   docker compose up -d db
+   neon login
+   neon init -y --agent claude-code --org-id org-autumn-voice-08922898 --project-id curly-lab-70654836 --no-config
+   neon checkout dev          # writes DATABASE_URL / DATABASE_URL_UNPOOLED for "dev" into .env
    ```
+   Then set `TEST_DATABASE_URL` in `.env` to the `test` branch (`neon connection-string test`).
+   Neon's `postgresql://...?sslmode=require` URLs are accepted as-is.
 
-4. **Apply database migrations:**
+4. **Apply database migrations** (dev branch, then the test branch):
    ```bash
    uv run alembic upgrade head
+   DATABASE_URL_DIRECT="$(neon connection-string test)" uv run alembic upgrade head
    ```
 
 5. **Start development API server:**

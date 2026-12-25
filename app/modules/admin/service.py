@@ -4,7 +4,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFoundError
+from app.core.errors import BadRequestError, NotFoundError
 from app.integrations.cloudinary.service import BaseCloudinaryService, get_cloudinary_service
 from app.jobs.queue import JobQueue
 from app.modules.admin.audit_service import AuditService
@@ -172,6 +172,11 @@ class AdminService:
         notes: str | None = None,
     ) -> None:
         incident = await self.incident_service.get_incident_by_id(incident_id)
+        if incident.review_status == "awaiting_media":
+            raise BadRequestError(
+                code="incident_has_no_photo",
+                message="This report's photo has not been uploaded yet.",
+            )
 
         category = await self.category_service.get_category_by_id(incident.category_id)
         ttl = category.default_ttl_minutes if category else 1440
@@ -180,21 +185,24 @@ class AdminService:
         expires_at = now + timedelta(minutes=ttl)
 
         before_status = incident.review_status
+        was_published = before_status == "published"
         await self.incident_service.update_incident_for_moderation(
             incident,
             {
                 "review_status": "published",
                 "review_reason": notes or "Approved by moderator",
-                "published_at": now,
-                "expires_at": expires_at,
+                "published_at": incident.published_at if was_published else now,
+                "expires_at": incident.expires_at if was_published else expires_at,
+                "lifecycle_status": incident.lifecycle_status if was_published else "active",
             },
         )
 
-        # Enqueue fanout alerts
-        await self.queue.enqueue(
-            job_type="fanout_alerts",
-            payload={"incident_id": str(incident.id)},
-        )
+        # Alert people nearby the first time it goes live.
+        if not was_published:
+            await self.queue.enqueue(
+                job_type="fanout_alerts",
+                payload={"incident_id": str(incident.id), "kind": "new"},
+            )
 
         # Audit log
         await self.log_audit_action(

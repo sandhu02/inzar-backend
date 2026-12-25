@@ -16,6 +16,7 @@ from app.modules.auth.schemas import (
 )
 from app.modules.auth.service import AuthService
 from tests.fakes import FakeEmailProvider, FakeGoogleAuthVerifier
+from tests.helpers import age_email_codes
 
 
 class FailingEmailProvider(FakeEmailProvider):
@@ -49,14 +50,14 @@ async def test_auth_service_resend_verification_and_forgot_password(
 ):
     # 1. Resend verification for non-existent email (should not raise)
     await auth_service_unit.resend_verification("nonexistent@example.com")
-    assert fake_email.get_last_token_for("nonexistent@example.com") is None
+    assert fake_email.get_last_code_for("nonexistent@example.com") is None
 
     # 2. Resend verification for existing unverified user
     await auth_service_unit.signup(
         SignupRequest(email="unverified-user@example.com", password="Password123!")
     )
     await auth_service_unit.resend_verification("unverified-user@example.com")
-    token = fake_email.get_last_token_for("unverified-user@example.com")
+    token = fake_email.get_last_code_for("unverified-user@example.com")
     assert token is not None
 
     # 3. Forgot password for non-existent email (should not raise)
@@ -94,10 +95,12 @@ async def test_signup_fails_if_verification_email_is_rejected(
 @pytest.mark.asyncio
 async def test_resend_verification_fails_if_email_is_rejected(
     auth_service_unit: AuthService,
+    db_session: AsyncSession,
 ):
-    await auth_service_unit.signup(
+    res = await auth_service_unit.signup(
         SignupRequest(email="resend-failed@example.com", password="Password123!")
     )
+    await age_email_codes(db_session, res.user.id, seconds=120)
     auth_service_unit.email_provider = FailingEmailProvider()
 
     with pytest.raises(AppError) as error:
@@ -113,28 +116,30 @@ async def test_auth_service_verify_email_edge_cases(
     db_session: AsyncSession,
     fake_email: FakeEmailProvider,
 ):
-    # Invalid token
-    with pytest.raises(BadRequestError):
-        await auth_service_unit.verify_email(VerifyEmailRequest(token="completely-bogus-token"))
+    # Unknown email
+    with pytest.raises(BadRequestError) as unknown:
+        await auth_service_unit.verify_email(
+            VerifyEmailRequest(email="nobody@example.com", code="123456")
+        )
+    assert unknown.value.code == "invalid_code"
 
-    # Expired token
-    await auth_service_unit.signup(
+    # Expired code
+    res = await auth_service_unit.signup(
         SignupRequest(email="expired-token@example.com", password="Password123!")
     )
-    token = fake_email.get_last_token_for("expired-token@example.com")
-    assert token is not None
+    code = fake_email.get_last_code_for("expired-token@example.com")
+    assert code is not None
 
-    # Manually expire the token in DB
-    token_hash = auth_service_unit._hash_token(token)
-    db_token = await auth_service_unit.auth_repo.get_email_token_by_hash(
-        token_hash, purpose="verify"
-    )
+    db_token = await auth_service_unit.auth_repo.get_latest_email_token(res.user.id, "verify")
     assert db_token is not None
     db_token.expires_at = datetime.now(UTC) - timedelta(hours=1)
     await db_session.commit()
 
-    with pytest.raises(BadRequestError):
-        await auth_service_unit.verify_email(VerifyEmailRequest(token=token))
+    with pytest.raises(BadRequestError) as expired:
+        await auth_service_unit.verify_email(
+            VerifyEmailRequest(email="expired-token@example.com", code=code)
+        )
+    assert expired.value.code == "invalid_code"
 
 
 @pytest.mark.asyncio
@@ -184,7 +189,9 @@ async def test_auth_service_reset_password_errors(
 ):
     with pytest.raises(BadRequestError):
         await auth_service_unit.reset_password(
-            ResetPasswordRequest(token="bad-token", new_password="NewPassword123!")
+            ResetPasswordRequest(
+                email="nobody@example.com", code="123456", new_password="NewPassword123!"
+            )
         )
 
 
@@ -210,9 +217,11 @@ async def test_auth_service_signup_duplicate_and_login_paths(
         )
     assert unverified_error.value.code == "email_not_verified"
 
-    verification_token = fake_email.get_last_token_for("dup@example.com")
+    verification_token = fake_email.get_last_code_for("dup@example.com")
     assert verification_token is not None
-    await auth_service_unit.verify_email(VerifyEmailRequest(token=verification_token))
+    await auth_service_unit.verify_email(
+        VerifyEmailRequest(email="dup@example.com", code=verification_token)
+    )
 
     # Login success
     login_res = await auth_service_unit.login(
@@ -310,11 +319,13 @@ async def test_auth_service_refresh_and_reset_full_flow(
 
     # Forgot password & Reset password success
     await auth_service_unit.forgot_password("refreshfull@example.com")
-    reset_tok = fake_email.get_last_token_for("refreshfull@example.com")
+    reset_tok = fake_email.get_last_code_for("refreshfull@example.com")
     assert reset_tok is not None
 
     await auth_service_unit.reset_password(
-        ResetPasswordRequest(token=reset_tok, new_password="NewSecurePassword123!")
+        ResetPasswordRequest(
+            email="refreshfull@example.com", code=reset_tok, new_password="NewSecurePassword123!"
+        )
     )
 
     # Verify new password can login
@@ -322,3 +333,53 @@ async def test_auth_service_refresh_and_reset_full_flow(
         LoginRequest(email="refreshfull@example.com", password="NewSecurePassword123!")
     )
     assert login_res.access_token is not None
+
+
+@pytest.mark.asyncio
+async def test_auth_service_google_login_fills_missing_display_name(
+    auth_service_unit: AuthService,
+    fake_google: FakeGoogleAuthVerifier,
+):
+    # Password account created without a name, later signs in with Google.
+    await auth_service_unit.signup(
+        SignupRequest(email="noname@example.com", password="Password123!")
+    )
+    fake_google.register_token(
+        "google-noname",
+        {
+            "sub": "google-sub-noname",
+            "email": "noname@example.com",
+            "email_verified": True,
+            "name": "Real Person",
+        },
+    )
+
+    res = await auth_service_unit.google_login(GoogleLoginRequest(id_token="google-noname"))
+
+    assert res.user.email == "noname@example.com"
+    assert res.user.display_name == "Real Person"
+
+
+@pytest.mark.asyncio
+async def test_auth_service_google_login_keeps_existing_display_name(
+    auth_service_unit: AuthService,
+    fake_google: FakeGoogleAuthVerifier,
+):
+    await auth_service_unit.signup(
+        SignupRequest(
+            email="named@example.com", password="Password123!", display_name="Chosen Name"
+        )
+    )
+    fake_google.register_token(
+        "google-named",
+        {
+            "sub": "google-sub-named",
+            "email": "named@example.com",
+            "email_verified": True,
+            "name": "Google Profile Name",
+        },
+    )
+
+    res = await auth_service_unit.google_login(GoogleLoginRequest(id_token="google-named"))
+
+    assert res.user.display_name == "Chosen Name"

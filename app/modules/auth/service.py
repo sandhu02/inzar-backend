@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import logging
 import secrets
 import time
@@ -24,6 +25,7 @@ from app.core.security import (
 )
 from app.integrations.email.provider import BaseEmailProvider
 from app.integrations.google_auth.verifier import BaseGoogleAuthVerifier
+from app.modules.auth.constants import EMAIL_CODE_DIGITS, EmailCodePurpose
 from app.modules.auth.repository import AuthRepository
 from app.modules.auth.schemas import (
     GoogleLoginRequest,
@@ -57,6 +59,72 @@ class AuthService:
     @staticmethod
     def _hash_token(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _hash_email_code(user_id: uuid.UUID, purpose: EmailCodePurpose, code: str) -> str:
+        # Keyed hash: a plain SHA-256 of one of 1M possible codes is trivial to reverse.
+        message = f"email-code:{purpose}:{user_id}:{code}".encode()
+        return hmac.new(settings.SECRET_KEY.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _invalid_code_error() -> BadRequestError:
+        return BadRequestError("Invalid or expired code", code="invalid_code")
+
+    async def _email_code_allowed(
+        self, user_id: uuid.UUID, purpose: EmailCodePurpose, now: datetime
+    ) -> bool:
+        """Enforce the resend cooldown and the hourly cap on codes sent to one user."""
+        latest = await self.auth_repo.get_latest_email_token(user_id, purpose)
+        cooldown = timedelta(seconds=settings.EMAIL_CODE_RESEND_COOLDOWN_SECONDS)
+        if latest is not None and latest.created_at > now - cooldown:
+            logger.info(
+                "Email code not sent: resend cooldown active",
+                extra={"extra_data": {"user_id": str(user_id), "purpose": purpose}},
+            )
+            return False
+
+        sent_last_hour = await self.auth_repo.count_email_tokens_since(
+            user_id, purpose, now - timedelta(hours=1)
+        )
+        if sent_last_hour >= settings.EMAIL_CODE_MAX_SENDS_PER_HOUR:
+            logger.warning(
+                "Email code not sent: hourly limit reached",
+                extra={"extra_data": {"user_id": str(user_id), "purpose": purpose}},
+            )
+            return False
+        return True
+
+    async def _create_email_code(
+        self, user_id: uuid.UUID, purpose: EmailCodePurpose, now: datetime
+    ) -> str:
+        """Store a new code (hashed) and invalidate any older active codes."""
+        await self.auth_repo.expire_active_email_tokens(user_id, purpose, now)
+        code = f"{secrets.randbelow(10**EMAIL_CODE_DIGITS):0{EMAIL_CODE_DIGITS}d}"
+        await self.auth_repo.create_email_token(
+            user_id=user_id,
+            purpose=purpose,
+            token_hash=self._hash_email_code(user_id, purpose, code),
+            expires_at=now + timedelta(minutes=settings.EMAIL_CODE_TTL_MINUTES),
+        )
+        return code
+
+    async def _redeem_email_code(
+        self, user_id: uuid.UUID, purpose: EmailCodePurpose, code: str
+    ) -> None:
+        """Consume the user's active code, counting failed attempts against it."""
+        token = await self.auth_repo.get_active_email_token_for_update(
+            user_id, purpose, datetime.now(UTC), settings.EMAIL_CODE_MAX_ATTEMPTS
+        )
+        if token is None:
+            raise self._invalid_code_error()
+
+        if not hmac.compare_digest(token.token_hash, self._hash_email_code(user_id, purpose, code)):
+            await self.auth_repo.increment_email_token_attempts(token)
+            # The error response rolls the request back, so persist the attempt first.
+            await self.session.commit()
+            raise self._invalid_code_error()
+
+        await self.auth_repo.mark_email_token_used(token)
 
     async def _issue_token_pair(
         self,
@@ -99,19 +167,8 @@ class AuthService:
             role="user",
         )
 
-        # Generate and store email verification token
-        raw_verify_token = secrets.token_urlsafe(32)
-        verify_hash = self._hash_token(raw_verify_token)
-        verify_expiry = datetime.now(UTC) + timedelta(hours=settings.EMAIL_TOKEN_TTL_HOURS)
-
-        await self.auth_repo.create_email_token(
-            user_id=user.id,
-            purpose="verify",
-            token_hash=verify_hash,
-            expires_at=verify_expiry,
-        )
-
-        if not await self.email_provider.send_verification_email(user.email, raw_verify_token):
+        code = await self._create_email_code(user.id, "verify", datetime.now(UTC))
+        if not await self.email_provider.send_verification_email(user.email, code):
             raise AppError(
                 message="Could not send verification email. Please try again later.",
                 code="email_delivery_failed",
@@ -241,6 +298,10 @@ class AuthService:
                     role="user",
                 )
 
+        # Fill in the Google profile name for accounts that never set one.
+        if display_name and not user.display_name:
+            await self.user_service.repository.update(user, display_name=display_name)
+
         if user.is_suspended:
             raise ForbiddenError("Your account has been suspended", code="account_suspended")
 
@@ -279,7 +340,10 @@ class AuthService:
         if token.expires_at < now:
             raise UnauthorizedError("Refresh token expired", code="token_expired")
 
-        user = await self.user_service.get_user_by_id(token.user_id)
+        user = await self.user_service.repository.get_by_id(token.user_id)
+        if user is None:
+            # Deleted account: its sessions are over (401 tells the app to sign out).
+            raise UnauthorizedError("Account has been deleted", code="account_deleted")
         if user.is_suspended:
             raise ForbiddenError("Your account has been suspended", code="account_suspended")
 
@@ -316,14 +380,28 @@ class AuthService:
         if token and token.revoked_at is None:
             await self.auth_repo.revoke_refresh_token(token)
 
-    async def verify_email(self, data: VerifyEmailRequest) -> None:
-        token_hash = self._hash_token(data.token)
-        token = await self.auth_repo.get_email_token_by_hash(token_hash, purpose="verify")
-        if not token or token.used_at is not None or token.expires_at < datetime.now(UTC):
-            raise BadRequestError("Invalid or expired verification token", code="invalid_token")
+    async def verify_email(
+        self, data: VerifyEmailRequest, user_agent: str | None = None
+    ) -> TokenResponse:
+        """Redeem a verification code and start a session, so the app skips a second login."""
+        user = await self.user_service.get_by_email(data.email)
+        if user is None or user.email_verified_at is not None:
+            raise self._invalid_code_error()
 
-        await self.auth_repo.mark_email_token_used(token)
-        await self.user_service.set_email_verified(token.user_id)
+        await self._redeem_email_code(user.id, "verify", data.code)
+        await self.user_service.set_email_verified(user.id)
+
+        if user.is_suspended:
+            raise ForbiddenError("Your account has been suspended", code="account_suspended")
+
+        access_token, refresh_token, expires_in = await self._issue_token_pair(user, user_agent)
+        return TokenResponse(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_type="bearer",
+            expires_in=expires_in,
+            user=self.user_service._to_response(user),
+        )
 
     async def resend_verification(self, email: str) -> None:
         if not self.email_provider.can_deliver_email:
@@ -334,49 +412,60 @@ class AuthService:
             )
 
         user = await self.user_service.get_by_email(email)
-        if user and not user.email_verified_at:
-            raw_token = secrets.token_urlsafe(32)
-            token_hash = self._hash_token(raw_token)
-            expiry = datetime.now(UTC) + timedelta(hours=settings.EMAIL_TOKEN_TTL_HOURS)
+        if not user or user.email_verified_at:
+            return
 
-            await self.auth_repo.create_email_token(
-                user_id=user.id,
-                purpose="verify",
-                token_hash=token_hash,
-                expires_at=expiry,
+        # A rate-limited request gets the same generic response; the previous code stays valid.
+        now = datetime.now(UTC)
+        if not await self._email_code_allowed(user.id, "verify", now):
+            return
+
+        code = await self._create_email_code(user.id, "verify", now)
+        if not await self.email_provider.send_verification_email(user.email, code):
+            raise AppError(
+                message="Could not send verification email. Please try again later.",
+                code="email_delivery_failed",
+                status_code=503,
             )
-            if not await self.email_provider.send_verification_email(user.email, raw_token):
-                raise AppError(
-                    message="Could not send verification email. Please try again later.",
-                    code="email_delivery_failed",
-                    status_code=503,
-                )
 
     async def forgot_password(self, email: str) -> None:
-        user = await self.user_service.get_by_email(email)
-        if user and user.password_hash and not user.is_suspended:
-            raw_token = secrets.token_urlsafe(32)
-            token_hash = self._hash_token(raw_token)
-            expiry = datetime.now(UTC) + timedelta(hours=settings.EMAIL_TOKEN_TTL_HOURS)
-
-            await self.auth_repo.create_email_token(
-                user_id=user.id,
-                purpose="reset",
-                token_hash=token_hash,
-                expires_at=expiry,
+        """Email a reset code. Accounts created with Google get one too, which is
+        how they add a password. The response never says whether the email exists."""
+        if not self.email_provider.can_deliver_email:
+            raise AppError(
+                message="Email delivery is not configured on the server.",
+                code="email_delivery_unavailable",
+                status_code=503,
             )
-            await self.email_provider.send_password_reset_email(user.email, raw_token)
+
+        user = await self.user_service.get_by_email(email)
+        if not user or user.is_suspended:
+            return
+
+        now = datetime.now(UTC)
+        if not await self._email_code_allowed(user.id, "reset", now):
+            return
+
+        code = await self._create_email_code(user.id, "reset", now)
+        if not await self.email_provider.send_password_reset_email(user.email, code):
+            # Same answer as success so the endpoint can't be used to probe for
+            # accounts; the person can request another code after the cooldown.
+            logger.error(
+                "Password reset email could not be sent",
+                extra={"extra_data": {"user_id": str(user.id)}},
+            )
 
     async def reset_password(self, data: ResetPasswordRequest) -> None:
-        token_hash = self._hash_token(data.token)
-        token = await self.auth_repo.get_email_token_by_hash(token_hash, purpose="reset")
-        if not token or token.used_at is not None or token.expires_at < datetime.now(UTC):
-            raise BadRequestError("Invalid or expired password reset token", code="invalid_token")
-
+        # Check the password first so a weak one doesn't burn a code attempt.
         validate_password_strength(data.new_password)
+
+        user = await self.user_service.get_by_email(data.email)
+        if user is None:
+            raise self._invalid_code_error()
+
+        await self._redeem_email_code(user.id, "reset", data.code)
         hashed_pwd = await asyncio.to_thread(hash_password, data.new_password)
 
-        await self.user_service.update_password(token.user_id, hashed_pwd)
-        await self.auth_repo.mark_email_token_used(token)
+        await self.user_service.update_password(user.id, hashed_pwd)
         # Revoke all active sessions on password change
-        await self.auth_repo.revoke_all_user_refresh_tokens(token.user_id)
+        await self.auth_repo.revoke_all_user_refresh_tokens(user.id)

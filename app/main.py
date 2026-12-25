@@ -8,7 +8,6 @@ from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import StreamingResponse
 
 from app.api.v1.router import api_v1_router
 from app.core.config import settings
@@ -19,19 +18,23 @@ from app.db.session import check_db_health, engine
 
 class ResponseEnvelopeMiddleware(BaseHTTPMiddleware):
     """
-    Interceptor ensuring uniform response structure across all /api/ endpoints:
+    Gives every failed /api/ request the same error shape:
     {
-        "status": true | false,
-        "success": true | false,
+        "status": false,
+        "success": false,
         "status_code": int,
-        "message": str (on error or info),
-        "data": ... (payload on success, null on error),
-        "error": { "code": "...", "message": "...", "details": {} } (on error)
+        "message": str,
+        "error": { "code": "...", "message": "...", "details": {} },
+        "data": null
     }
+
+    Successful responses are left as they are: the body is the payload itself
+    (an object or a list), as the OpenAPI schema describes. Errors raised through
+    app.core.errors already have this shape; this catches the rest (unknown
+    routes, unhandled exceptions, plain HTTPException bodies).
     """
 
     async def dispatch(self, request: Request, call_next: Any) -> Response:
-        # Pass through docs, openapi, and system health checks without modification
         if not request.url.path.startswith("/api/"):
             res: Response = await call_next(request)
             return res
@@ -52,102 +55,84 @@ class ResponseEnvelopeMiddleware(BaseHTTPMiddleware):
             else:
                 msg = "An unexpected server error occurred"
                 code = "internal_server_error"
+            return JSONResponse(status_code=500, content=_error_envelope(500, code, msg))
 
-            content = {
-                "status": False,
-                "success": False,
-                "status_code": 500,
-                "message": msg,
-                "error": {
-                    "code": code,
-                    "message": msg,
-                    "details": {},
-                },
-                "data": None,
-            }
-            return JSONResponse(status_code=500, content=content)
-
-        # Do not modify HTTP 204 No Content
-        if response.status_code == 204:
+        if response.status_code < 400:
+            return response
+        if "application/json" not in response.headers.get("content-type", ""):
             return response
 
-        content_type = response.headers.get("content-type", "")
-        if "application/json" not in content_type:
-            return response
-
-        # Consume response body
-        if isinstance(response, StreamingResponse):
-            raw_chunks: list[bytes] = []
-            async for chunk in response.body_iterator:
-                if isinstance(chunk, bytes):
-                    raw_chunks.append(chunk)
-                elif isinstance(chunk, str):
-                    raw_chunks.append(chunk.encode("utf-8"))
-                else:
-                    raw_chunks.append(bytes(chunk))
-            body_bytes = b"".join(raw_chunks)
-        else:
-            body_bytes = bytes(getattr(response, "body", b""))
-
-        if not body_bytes:
-            return response
-
+        # call_next hands back a streaming response: read the whole body.
+        body_bytes = await _read_body(response)
         try:
-            body = json.loads(body_bytes.decode("utf-8"))
-        except Exception:
-            return Response(
-                content=body_bytes,
-                status_code=response.status_code,
-                headers=dict(response.headers),
-                media_type=response.media_type,
+            body = json.loads(body_bytes.decode("utf-8")) if body_bytes else None
+        except ValueError:
+            body = None
+
+        if isinstance(body, dict) and "status" in body and "error" in body:
+            new_content = body_bytes  # already in the error shape
+        else:
+            error_obj = body.get("error") if isinstance(body, dict) else None
+            detail = body.get("detail") if isinstance(body, dict) else None
+            msg = (
+                (error_obj.get("message") if isinstance(error_obj, dict) else None)
+                or (body.get("message") if isinstance(body, dict) else None)
+                or (detail if isinstance(detail, str) else None)
+                or "Request failed"
+            )
+            code = (
+                error_obj.get("code") if isinstance(error_obj, dict) else None
+            ) or _default_error_code(response.status_code)
+            new_content = json.dumps(_error_envelope(response.status_code, code, msg)).encode(
+                "utf-8"
             )
 
-        # Do not double-envelope if response already adheres to standard shape
-        if isinstance(body, dict) and "status" in body and "status_code" in body and "data" in body:
-            new_content = body_bytes
-        else:
-            is_success = response.status_code < 400
-            if is_success:
-                enveloped: dict[str, Any] = {
-                    "status": True,
-                    "success": True,
-                    "status_code": response.status_code,
-                    "data": body,
-                }
-            else:
-                error_obj = body.get("error", {}) if isinstance(body, dict) else {}
-                code = error_obj.get("code", "error") if isinstance(error_obj, dict) else "error"
-                msg = (
-                    (error_obj.get("message") if isinstance(error_obj, dict) else None)
-                    or (body.get("message") if isinstance(body, dict) else None)
-                    or "Request failed"
-                )
-                enveloped = {
-                    "status": False,
-                    "success": False,
-                    "status_code": response.status_code,
-                    "message": msg,
-                    "error": (
-                        error_obj
-                        if (isinstance(error_obj, dict) and error_obj)
-                        else {
-                            "code": code,
-                            "message": msg,
-                            "details": {},
-                        }
-                    ),
-                    "data": None,
-                }
-            new_content = json.dumps(enveloped).encode("utf-8")
-
-        headers = dict(response.headers)
-        headers["content-length"] = str(len(new_content))
+        headers = {
+            k: v
+            for k, v in response.headers.items()
+            if k.lower() not in ("content-length", "content-type")
+        }
         return Response(
             content=new_content,
             status_code=response.status_code,
             headers=headers,
             media_type="application/json",
         )
+
+
+def _error_envelope(status_code: int, code: str, message: str) -> dict[str, Any]:
+    return {
+        "status": False,
+        "success": False,
+        "status_code": status_code,
+        "message": message,
+        "error": {"code": code, "message": message, "details": {}},
+        "data": None,
+    }
+
+
+def _default_error_code(status_code: int) -> str:
+    return {
+        400: "bad_request",
+        401: "unauthorized",
+        403: "forbidden",
+        404: "not_found",
+        405: "method_not_allowed",
+        409: "conflict",
+        410: "gone",
+        422: "validation_error",
+        429: "rate_limited",
+    }.get(status_code, "error")
+
+
+async def _read_body(response: Response) -> bytes:
+    iterator = getattr(response, "body_iterator", None)
+    if iterator is None:
+        return bytes(getattr(response, "body", b""))
+    chunks: list[bytes] = []
+    async for chunk in iterator:
+        chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8"))
+    return b"".join(chunks)
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -182,6 +167,16 @@ async def lifespan(app: FastAPI) -> Any:
             await asyncio.to_thread(_upgrade)
         except Exception as e:
             logging.getLogger("inzar.startup").warning("Auto-migration check notice: %s", e)
+
+    # Default categories and settings: without them nobody can submit a report.
+    # Idempotent, so every start (and every API worker) can run it.
+    if settings.SEED_ON_STARTUP and settings.APP_ENV != "test":
+        try:
+            from app.cli import seed_data
+
+            await seed_data()
+        except Exception as e:
+            logging.getLogger("inzar.startup").warning("Seeding defaults skipped: %s", e)
 
     # Optional Sentry tracking hook
     if settings.SENTRY_DSN:

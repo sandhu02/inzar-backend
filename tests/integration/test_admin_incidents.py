@@ -20,6 +20,7 @@ async def test_admin_incidents_authorization(
     reg_user = await user_service.create_user(email="regular_inc@example.com", role="user")
     mod_user = await user_service.create_user(email="moderator_inc@example.com", role="moderator")
     admin_user = await user_service.create_user(email="admin_inc@example.com", role="admin")
+    await db_session.commit()
 
     token_reg = create_access_token(str(reg_user.id), "user")
     token_mod = create_access_token(str(mod_user.id), "moderator")
@@ -134,10 +135,12 @@ async def test_admin_incidents_filtering_and_search(
     )
     await inc_repo.update(inc3, {"review_status": "rejected", "lifecycle_status": "resolved"})
 
+    await db_session.commit()
+
     # 1. Query all
     res_all = await client.get("/api/v1/admin/incidents", headers=headers)
     assert res_all.status_code == 200
-    data_all = res_all.json()["data"]
+    data_all = res_all.json()
     returned_ids = [item["id"] for item in data_all]
     assert str(inc1.id) in returned_ids
     assert str(inc2.id) in returned_ids
@@ -146,7 +149,7 @@ async def test_admin_incidents_filtering_and_search(
     # 2. Filter by review_status
     res_pub = await client.get("/api/v1/admin/incidents?review_status=published", headers=headers)
     assert res_pub.status_code == 200
-    data_pub = res_pub.json()["data"]
+    data_pub = res_pub.json()
     assert len(data_pub) == 1
     assert data_pub[0]["id"] == str(inc1.id)
     assert data_pub[0]["category_slug"] == cat1.slug
@@ -154,39 +157,39 @@ async def test_admin_incidents_filtering_and_search(
 
     res_nr = await client.get("/api/v1/admin/incidents?review_status=needs_review", headers=headers)
     assert res_nr.status_code == 200
-    data_nr = res_nr.json()["data"]
+    data_nr = res_nr.json()
     assert len(data_nr) == 1
     assert data_nr[0]["id"] == str(inc2.id)
 
     # 3. Filter by lifecycle_status
     res_res = await client.get("/api/v1/admin/incidents?lifecycle_status=resolved", headers=headers)
     assert res_res.status_code == 200
-    data_res = res_res.json()["data"]
+    data_res = res_res.json()
     assert len(data_res) == 1
     assert data_res[0]["id"] == str(inc3.id)
 
     # 4. Filter by category_id
     res_cat = await client.get(f"/api/v1/admin/incidents?category_id={cat2.id}", headers=headers)
     assert res_cat.status_code == 200
-    data_cat = res_cat.json()["data"]
+    data_cat = res_cat.json()
     assert len(data_cat) == 1
     assert data_cat[0]["id"] == str(inc2.id)
 
     # 5. Search query (matches title or description or place_label)
     res_search = await client.get("/api/v1/admin/incidents?query=cargo", headers=headers)
     assert res_search.status_code == 200
-    data_search = res_search.json()["data"]
+    data_search = res_search.json()
     assert len(data_search) == 1
     assert data_search[0]["id"] == str(inc2.id)
 
     res_search2 = await client.get("/api/v1/admin/incidents?query=Pavilion", headers=headers)
     assert res_search2.status_code == 200
-    data_search2 = res_search2.json()["data"]
+    data_search2 = res_search2.json()
     assert len(data_search2) == 1
     assert data_search2[0]["id"] == str(inc3.id)
 
     # 6. Pagination (limit and offset)
     res_page = await client.get("/api/v1/admin/incidents?limit=1&offset=0", headers=headers)
     assert res_page.status_code == 200
-    data_page = res_page.json()["data"]
+    data_page = res_page.json()
     assert len(data_page) == 1

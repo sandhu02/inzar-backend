@@ -47,6 +47,20 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    session: AsyncSession = Depends(get_db),
+) -> User | None:
+    """The caller if they sent a token, None for anonymous requests.
+
+    A token that is sent but invalid or expired still fails with 401, so the
+    app refreshes it instead of silently getting the anonymous view."""
+    if not credentials or not credentials.credentials:
+        return None
+    return await get_current_user(request, credentials, session)
+
+
 async def require_user(current_user: User = Depends(get_current_user)) -> User:
     """Ensure caller is authenticated as a valid active user."""
     return current_user

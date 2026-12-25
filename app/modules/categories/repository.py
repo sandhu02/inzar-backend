@@ -39,6 +39,10 @@ class CategoryRepository:
         await self.session.flush()
         return category
 
+    async def create_category(self, **fields: Any) -> Category:
+        """Keyword form of create(), e.g. for seeding and tests."""
+        return await self.create(fields)
+
     async def update(self, category: Category, update_data: dict[str, Any]) -> Category:
         for key, value in update_data.items():
             if hasattr(category, key):

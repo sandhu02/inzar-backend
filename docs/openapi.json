@@ -293,7 +293,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Verify user email address using token",
+        "summary": "Verify email with the 6-digit code and start a session",
         "operationId": "verify_email_api_v1_auth_verify_email_post",
         "requestBody": {
           "content": {
@@ -311,11 +311,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "type": "object",
-                  "title": "Response Verify Email Api V1 Auth Verify Email Post"
+                  "$ref": "#/components/schemas/TokenResponse"
                 }
               }
             }
@@ -338,7 +334,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Request a new email verification token",
+        "summary": "Request a new 6-digit email verification code",
         "operationId": "resend_verification_api_v1_auth_resend_verification_post",
         "requestBody": {
           "content": {
@@ -383,7 +379,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Request password reset token",
+        "summary": "Request a 6-digit password reset code",
         "operationId": "forgot_password_api_v1_auth_forgot_password_post",
         "requestBody": {
           "content": {
@@ -428,7 +424,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Reset password with reset token",
+        "summary": "Reset password with the 6-digit reset code",
         "operationId": "reset_password_api_v1_auth_reset_password_post",
         "requestBody": {
           "content": {
@@ -2050,8 +2046,13 @@
         "tags": [
           "Incidents"
         ],
-        "summary": "Get sanitized public incident details with age and relative distance",
+        "summary": "Get incident details (the reporter can also open their unpublished reports)",
         "operationId": "get_incident_public_details_api_v1_incidents__incident_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "incident_id",
@@ -2122,6 +2123,45 @@
             }
           }
         }
+      },
+      "delete": {
+        "tags": [
+          "Incidents"
+        ],
+        "summary": "Delete one of your reports that never went live (photo missing or not approved)",
+        "operationId": "delete_incident_api_v1_incidents__incident_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Incident Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/incidents/{incident_id}/flags": {
@@ -2129,7 +2169,7 @@
         "tags": [
           "Incidents"
         ],
-        "summary": "Flag an incident report as incorrect, abuse, or community-resolved",
+        "summary": "Flag a live report: incorrect, abuse, resolved, or confirm (\"I see it too\")",
         "operationId": "flag_incident_api_v1_incidents__incident_id__flags_post",
         "security": [
           {
@@ -2293,8 +2333,13 @@
         "tags": [
           "Incidents"
         ],
-        "summary": "Get current review and lifecycle status of an incident",
+        "summary": "Get the review and lifecycle status of one of your reports",
         "operationId": "get_incident_status_api_v1_incidents__incident_id__status_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "parameters": [
           {
             "name": "incident_id",
@@ -2331,12 +2376,60 @@
         }
       }
     },
+    "/api/v1/incidents/{incident_id}/media/upload-params": {
+      "post": {
+        "tags": [
+          "Incidents"
+        ],
+        "summary": "Get fresh signed upload parameters for a report still waiting for its photo",
+        "operationId": "refresh_upload_params_api_v1_incidents__incident_id__media_upload_params_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "incident_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Incident Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaUploadParamsResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/incidents/{incident_id}/resubmit": {
       "post": {
         "tags": [
           "Incidents"
         ],
-        "summary": "Resubmit a rejected report with new metadata or photo",
+        "summary": "Resubmit a rejected report with a new photo (and optionally a new category or text)",
         "operationId": "resubmit_incident_api_v1_incidents__incident_id__resubmit_post",
         "security": [
           {
@@ -3824,6 +3917,13 @@
             "title": "Abuse Flag Hide Threshold",
             "default": 3
           },
+          "corroboration_threshold": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Corroboration Threshold",
+            "default": 2
+          },
           "alert_digest_threshold": {
             "type": "integer",
             "maximum": 20.0,
@@ -3945,6 +4045,19 @@
               }
             ],
             "title": "Abuse Flag Hide Threshold"
+          },
+          "corroboration_threshold": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 20.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Corroboration Threshold"
           },
           "alert_digest_threshold": {
             "anyOf": [
@@ -4103,7 +4216,7 @@
         "properties": {
           "type": {
             "type": "string",
-            "pattern": "^(incorrect|abuse|resolved)$",
+            "pattern": "^(incorrect|abuse|resolved|confirm)$",
             "title": "Type"
           },
           "note": {
@@ -4146,6 +4259,19 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "verification_label": {
+            "type": "string",
+            "title": "Verification Label"
+          },
+          "lifecycle_status": {
+            "type": "string",
+            "title": "Lifecycle Status"
+          },
+          "confirm_count": {
+            "type": "integer",
+            "title": "Confirm Count",
+            "default": 0
           }
         },
         "type": "object",
@@ -4153,7 +4279,9 @@
           "id",
           "incident_id",
           "type",
-          "created_at"
+          "created_at",
+          "verification_label",
+          "lifecycle_status"
         ],
         "title": "IncidentFlagResponse"
       },
@@ -4169,9 +4297,17 @@
             "format": "uuid",
             "title": "Category Id"
           },
+          "category_slug": {
+            "type": "string",
+            "title": "Category Slug"
+          },
           "title": {
             "type": "string",
             "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
           },
           "latitude": {
             "type": "number",
@@ -4200,6 +4336,11 @@
             "type": "integer",
             "title": "Age Minutes"
           },
+          "reported_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Reported At"
+          },
           "distance_m": {
             "anyOf": [
               {
@@ -4214,6 +4355,22 @@
           "verification_label": {
             "type": "string",
             "title": "Verification Label"
+          },
+          "lifecycle_status": {
+            "type": "string",
+            "title": "Lifecycle Status"
+          },
+          "last_confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Confirmed At"
           },
           "media_thumbnail_url": {
             "anyOf": [
@@ -4231,13 +4388,17 @@
         "required": [
           "id",
           "category_id",
+          "category_slug",
           "title",
+          "description",
           "latitude",
           "longitude",
           "place_label",
           "urgency",
           "age_minutes",
-          "verification_label"
+          "reported_at",
+          "verification_label",
+          "lifecycle_status"
         ],
         "title": "IncidentMapItemResponse"
       },
@@ -4252,6 +4413,10 @@
             "type": "string",
             "format": "uuid",
             "title": "Category Id"
+          },
+          "category_slug": {
+            "type": "string",
+            "title": "Category Slug"
           },
           "title": {
             "type": "string",
@@ -4358,12 +4523,41 @@
               }
             ],
             "title": "Media Url"
+          },
+          "confirm_count": {
+            "type": "integer",
+            "title": "Confirm Count",
+            "default": 0
+          },
+          "is_mine": {
+            "type": "boolean",
+            "title": "Is Mine",
+            "default": false
+          },
+          "my_flags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "My Flags"
+          },
+          "review_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Reason"
           }
         },
         "type": "object",
         "required": [
           "id",
           "category_id",
+          "category_slug",
           "title",
           "description",
           "latitude",
@@ -4407,6 +4601,18 @@
       },
       "IncidentResubmitRequest": {
         "properties": {
+          "category_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category Id"
+          },
           "title": {
             "anyOf": [
               {
@@ -4670,6 +4876,32 @@
         ],
         "title": "MediaConfirmResponse"
       },
+      "MediaUploadParamsResponse": {
+        "properties": {
+          "incident_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Incident Id"
+          },
+          "review_status": {
+            "type": "string",
+            "title": "Review Status"
+          },
+          "upload_params": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Upload Params"
+          }
+        },
+        "type": "object",
+        "required": [
+          "incident_id",
+          "review_status",
+          "upload_params"
+        ],
+        "title": "MediaUploadParamsResponse",
+        "description": "Fresh signed upload parameters for a report still waiting for its photo."
+      },
       "ModerationApproveRequest": {
         "properties": {
           "notes": {
@@ -4847,6 +5079,10 @@
             "format": "uuid",
             "title": "Category Id"
           },
+          "category_slug": {
+            "type": "string",
+            "title": "Category Slug"
+          },
           "title": {
             "type": "string",
             "title": "Title"
@@ -4914,6 +5150,22 @@
             ],
             "title": "Published At"
           },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "age_minutes": {
+            "type": "integer",
+            "title": "Age Minutes"
+          },
           "media_url": {
             "anyOf": [
               {
@@ -4930,6 +5182,7 @@
         "required": [
           "id",
           "category_id",
+          "category_slug",
           "title",
           "description",
           "latitude",
@@ -4940,15 +5193,23 @@
           "verification_label",
           "lifecycle_status",
           "reported_at",
-          "published_at"
+          "published_at",
+          "age_minutes"
         ],
         "title": "ReporterIncidentResponse"
       },
       "ResetPasswordRequest": {
         "properties": {
-          "token": {
+          "email": {
             "type": "string",
-            "title": "Token"
+            "format": "email",
+            "title": "Email"
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^\\d{6}$",
+            "title": "Code",
+            "description": "6-digit code from the email"
           },
           "new_password": {
             "type": "string",
@@ -4958,7 +5219,8 @@
         },
         "type": "object",
         "required": [
-          "token",
+          "email",
+          "code",
           "new_password"
         ],
         "title": "ResetPasswordRequest"
@@ -5036,6 +5298,46 @@
             "type": "string",
             "format": "date-time",
             "title": "Export Generated At"
+          },
+          "reports": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Reports"
+          },
+          "alert_preferences": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alert Preferences"
+          },
+          "devices": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Devices"
+          },
+          "flags_submitted": {
+            "type": "integer",
+            "title": "Flags Submitted",
+            "default": 0
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Notes"
           }
         },
         "type": "object",
@@ -5077,10 +5379,31 @@
             "title": "Email Verified",
             "default": false
           },
+          "has_password": {
+            "type": "boolean",
+            "title": "Has Password",
+            "default": false
+          },
+          "google_linked": {
+            "type": "boolean",
+            "title": "Google Linked",
+            "default": false
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "report_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Count"
           }
         },
         "type": "object",
@@ -5107,6 +5430,7 @@
             "title": "Display Name"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "title": "UserUpdate"
       },
@@ -5152,14 +5476,22 @@
       },
       "VerifyEmailRequest": {
         "properties": {
-          "token": {
+          "email": {
             "type": "string",
-            "title": "Token"
+            "format": "email",
+            "title": "Email"
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^\\d{6}$",
+            "title": "Code",
+            "description": "6-digit code from the email"
           }
         },
         "type": "object",
         "required": [
-          "token"
+          "email",
+          "code"
         ],
         "title": "VerifyEmailRequest"
       }

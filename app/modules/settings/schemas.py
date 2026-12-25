@@ -13,6 +13,9 @@ class GlobalSettingsSchema(BaseModel):
     max_description_length: int = Field(default=1000, ge=100, le=5000)
     review_mode: Literal["auto_approve", "manual"] = "auto_approve"
     abuse_flag_hide_threshold: int = Field(default=3, ge=1, le=20)
+    # People (besides the reporter) who must confirm a report before it shows
+    # as community corroborated.
+    corroboration_threshold: int = Field(default=2, ge=1, le=20)
     alert_digest_threshold: int = Field(default=3, ge=2, le=20)
     alert_digest_window_minutes: int = Field(default=30, ge=5, le=180)
     min_account_age_minutes_to_report: int = Field(default=0, ge=0, le=10080)
@@ -28,6 +31,7 @@ class GlobalSettingsUpdateSchema(BaseModel):
     max_description_length: int | None = Field(default=None, ge=100, le=5000)
     review_mode: Literal["auto_approve", "manual"] | None = None
     abuse_flag_hide_threshold: int | None = Field(default=None, ge=1, le=20)
+    corroboration_threshold: int | None = Field(default=None, ge=1, le=20)
     alert_digest_threshold: int | None = Field(default=None, ge=2, le=20)
     alert_digest_window_minutes: int | None = Field(default=None, ge=5, le=180)
     min_account_age_minutes_to_report: int | None = Field(default=None, ge=0, le=10080)

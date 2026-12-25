@@ -1,5 +1,6 @@
 from pydantic import BaseModel, EmailStr, Field
 
+from app.modules.auth.constants import EMAIL_CODE_PATTERN
 from app.modules.users.schemas import UserResponse
 
 
@@ -27,7 +28,8 @@ class LogoutRequest(BaseModel):
 
 
 class VerifyEmailRequest(BaseModel):
-    token: str
+    email: EmailStr
+    code: str = Field(pattern=EMAIL_CODE_PATTERN, description="6-digit code from the email")
 
 
 class ResendVerificationRequest(BaseModel):
@@ -39,7 +41,8 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    token: str
+    email: EmailStr
+    code: str = Field(pattern=EMAIL_CODE_PATTERN, description="6-digit code from the email")
     new_password: str = Field(min_length=8)
 
 

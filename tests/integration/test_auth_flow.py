@@ -1,11 +1,15 @@
+import uuid
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.cli import create_admin
+from app.core.config import settings
 from app.core.rate_limit import rate_limiter
 from app.modules.users.service import UserService
 from tests.fakes import FakeEmailProvider, FakeGoogleAuthVerifier
+from tests.helpers import age_email_codes
 
 
 @pytest.mark.asyncio
@@ -57,18 +61,65 @@ async def test_email_verification_flow(
         json={"email": email, "password": "Password12345!", "display_name": "Verify Me"},
     )
 
-    token = fake_email.get_last_token_for(email)
-    assert token is not None
+    code = fake_email.get_last_code_for(email)
+    assert code is not None and len(code) == 6 and code.isdigit()
 
-    # Verify email
-    res_verify = await client.post("/api/v1/auth/verify-email", json={"token": token})
+    # Malformed codes are rejected by validation
+    res_malformed = await client.post(
+        "/api/v1/auth/verify-email", json={"email": email, "code": "12ab56"}
+    )
+    assert res_malformed.status_code == 422
+
+    # Verifying returns a session, so the app doesn't need a second login
+    res_verify = await client.post("/api/v1/auth/verify-email", json={"email": email, "code": code})
     assert res_verify.status_code == 200
-    assert res_verify.json()["message"] == "Email verified successfully"
+    body = res_verify.json()
+    assert body["access_token"] and body["refresh_token"]
+    assert body["user"]["email_verified"] is True
 
-    # Single-use: Reusing the same verification token must fail
-    res_reuse = await client.post("/api/v1/auth/verify-email", json={"token": token})
+    # Single-use: Reusing the same code must fail
+    res_reuse = await client.post("/api/v1/auth/verify-email", json={"email": email, "code": code})
     assert res_reuse.status_code == 400
-    assert res_reuse.json()["error"]["code"] == "invalid_token"
+    assert res_reuse.json()["error"]["code"] == "invalid_code"
+
+
+@pytest.mark.asyncio
+async def test_verification_code_locks_after_max_wrong_attempts(
+    client: AsyncClient,
+    fake_email: FakeEmailProvider,
+    db_session: AsyncSession,
+):
+    rate_limiter.reset()
+    email = "lockout@example.com"
+    res_signup = await client.post(
+        "/api/v1/auth/signup", json={"email": email, "password": "Password12345!"}
+    )
+    user_id = res_signup.json()["user"]["id"]
+    code = fake_email.get_last_code_for(email)
+    assert code is not None
+    wrong_code = f"{(int(code) + 1) % 1_000_000:06d}"
+
+    # Each failed request is rolled back, but its attempt must still be counted.
+    for _ in range(settings.EMAIL_CODE_MAX_ATTEMPTS):
+        res_wrong = await client.post(
+            "/api/v1/auth/verify-email", json={"email": email, "code": wrong_code}
+        )
+        assert res_wrong.status_code == 400
+        assert res_wrong.json()["error"]["code"] == "invalid_code"
+
+    res_locked = await client.post("/api/v1/auth/verify-email", json={"email": email, "code": code})
+    assert res_locked.status_code == 400
+
+    # A fresh code (after the resend cooldown) works again.
+    await age_email_codes(db_session, uuid.UUID(user_id), seconds=120)
+    res_resend = await client.post("/api/v1/auth/resend-verification", json={"email": email})
+    assert res_resend.status_code == 200
+    new_code = fake_email.get_last_code_for(email)
+    assert new_code is not None
+    res_verify = await client.post(
+        "/api/v1/auth/verify-email", json={"email": email, "code": new_code}
+    )
+    assert res_verify.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -90,11 +141,11 @@ async def test_login_flow_and_no_user_enumeration(
     assert res_unverified.status_code == 403
     assert res_unverified.json()["error"]["code"] == "email_not_verified"
 
-    verification_token = fake_email.get_last_token_for(email)
+    verification_token = fake_email.get_last_code_for(email)
     assert verification_token is not None
     res_verify = await client.post(
         "/api/v1/auth/verify-email",
-        json={"token": verification_token},
+        json={"email": email, "code": verification_token},
     )
     assert res_verify.status_code == 200
 
@@ -236,22 +287,23 @@ async def test_password_reset_flow(client: AsyncClient, fake_email: FakeEmailPro
     res_signup = await client.post("/api/v1/auth/signup", json={"email": email, "password": pwd1})
     initial_refresh = res_signup.json()["refresh_token"]
 
-    verification_token = fake_email.get_last_token_for(email)
+    verification_token = fake_email.get_last_code_for(email)
     assert verification_token is not None
     res_verify = await client.post(
         "/api/v1/auth/verify-email",
-        json={"token": verification_token},
+        json={"email": email, "code": verification_token},
     )
     assert res_verify.status_code == 200
 
     # Request reset
     await client.post("/api/v1/auth/forgot-password", json={"email": email})
-    token = fake_email.get_last_token_for(email)
+    token = fake_email.get_last_code_for(email)
     assert token is not None
 
     # Reset password
     res_reset = await client.post(
-        "/api/v1/auth/reset-password", json={"token": token, "new_password": pwd2}
+        "/api/v1/auth/reset-password",
+        json={"email": email, "code": token, "new_password": pwd2},
     )
     assert res_reset.status_code == 200
 
@@ -265,7 +317,8 @@ async def test_password_reset_flow(client: AsyncClient, fake_email: FakeEmailPro
 
     # Reset token cannot be reused
     res_reuse = await client.post(
-        "/api/v1/auth/reset-password", json={"token": token, "new_password": "AnotherPwd789!"}
+        "/api/v1/auth/reset-password",
+        json={"email": email, "code": token, "new_password": "AnotherPwd789!"},
     )
     assert res_reuse.status_code == 400
 
@@ -397,3 +450,44 @@ async def test_role_guard_matrix(client: AsyncClient, db_session: AsyncSession):
         assert (await ac.get("/test-reg", headers=h_admin)).status_code == 200
         assert (await ac.get("/test-mod", headers=h_admin)).status_code == 200
         assert (await ac.get("/test-admin", headers=h_admin)).status_code == 200
+
+
+async def test_deleted_account_frees_the_email_and_ends_sessions(client: AsyncClient):
+    rate_limiter.reset()
+    email = "come-back@example.com"
+    signup = await client.post(
+        "/api/v1/auth/signup",
+        json={"email": email, "password": "Password123!", "display_name": "First Name"},
+    )
+    tokens = signup.json()
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    me = (await client.get("/api/v1/me", headers=headers)).json()
+    assert me["has_password"] is True
+    assert me["google_linked"] is False
+    assert me["report_count"] == 0
+
+    # Sending no name keeps the current one.
+    unchanged = await client.patch("/api/v1/me", headers=headers, json={})
+    assert unchanged.json()["display_name"] == "First Name"
+
+    assert (await client.delete("/api/v1/me", headers=headers)).status_code == 200
+
+    refresh = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+    )
+    assert refresh.status_code == 401
+
+    again = await client.post(
+        "/api/v1/auth/signup",
+        json={"email": email, "password": "Password123!", "display_name": "Second Name"},
+    )
+    assert again.status_code in (200, 201), again.text
+
+
+async def test_unknown_route_uses_the_error_envelope(client: AsyncClient):
+    res = await client.get("/api/v1/no-such-endpoint")
+    assert res.status_code == 404
+    body = res.json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "not_found"

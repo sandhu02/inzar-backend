@@ -1,4 +1,6 @@
+import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +19,31 @@ class AlertService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
         self.repo = AlertRepository(session)
+
+    async def export_for_user(
+        self, user_id: uuid.UUID
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Alert settings and registered devices, for the user's data export.
+        Device tokens themselves are left out."""
+        pref = await self.repo.get_preferences(user_id)
+        preferences = (
+            {
+                "enabled": pref.enabled,
+                "latitude": pref.center_lat,
+                "longitude": pref.center_lon,
+                "radius_km": pref.radius_km,
+                "categories": pref.categories,
+                "min_urgency": pref.min_urgency,
+                "updated_at": pref.updated_at.isoformat(),
+            }
+            if pref
+            else None
+        )
+        devices = [
+            {"platform": platform, "last_seen_at": last_seen.isoformat()}
+            for platform, last_seen in await self.repo.list_devices(user_id)
+        ]
+        return preferences, devices
 
     async def get_preferences(self, user: User) -> AlertPreferencesResponse:
         pref = await self.repo.get_preferences(user.id)

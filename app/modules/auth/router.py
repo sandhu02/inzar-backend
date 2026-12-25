@@ -119,22 +119,25 @@ async def logout(
 
 @router.post(
     "/verify-email",
+    response_model=TokenResponse,
     status_code=200,
-    summary="Verify user email address using token",
+    dependencies=[Depends(auth_limiter)],
+    summary="Verify email with the 6-digit code and start a session",
 )
 async def verify_email(
+    request: Request,
     payload: VerifyEmailRequest,
     auth_service: AuthService = Depends(get_auth_service),
-) -> dict[str, str]:
-    await auth_service.verify_email(payload)
-    return {"message": "Email verified successfully"}
+) -> TokenResponse:
+    user_agent = request.headers.get("user-agent")
+    return await auth_service.verify_email(payload, user_agent=user_agent)
 
 
 @router.post(
     "/resend-verification",
     status_code=200,
     dependencies=[Depends(auth_limiter)],
-    summary="Request a new email verification token",
+    summary="Request a new 6-digit email verification code",
 )
 async def resend_verification(
     payload: ForgotPasswordRequest,  # uses email field
@@ -142,7 +145,7 @@ async def resend_verification(
 ) -> dict[str, str]:
     await auth_service.resend_verification(payload.email)
     return {
-        "message": "If the email is registered and unverified, a verification link has been sent."
+        "message": "If the email is registered and unverified, a verification code has been sent."
     }
 
 
@@ -150,7 +153,7 @@ async def resend_verification(
     "/forgot-password",
     status_code=200,
     dependencies=[Depends(auth_limiter)],
-    summary="Request password reset token",
+    summary="Request a 6-digit password reset code",
 )
 async def forgot_password(
     payload: ForgotPasswordRequest,
@@ -164,7 +167,7 @@ async def forgot_password(
     "/reset-password",
     status_code=200,
     dependencies=[Depends(auth_limiter)],
-    summary="Reset password with reset token",
+    summary="Reset password with the 6-digit reset code",
 )
 async def reset_password(
     payload: ResetPasswordRequest,

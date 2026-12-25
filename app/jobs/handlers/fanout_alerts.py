@@ -44,12 +44,20 @@ async def handle_fanout_alerts(
 
     # For update or resolved notifications, limit exclusively to users already notified
     if kind in ["update", "resolved"]:
-        eligible_user_ids = await alert_repo.get_users_notified_for_incident(incident.id)
+        eligible_user_ids = [
+            uid
+            for uid in await alert_repo.get_users_notified_for_incident(incident.id)
+            if not await alert_repo.is_notified(user_id=uid, incident_id=incident.id, kind=kind)
+        ]
     else:
-        # Spatial match
+        if incident.lifecycle_status not in ("active", "stale"):
+            logger.info(f"Incident {incident_id} is {incident.lifecycle_status}; no new alerts.")
+            return
+        # Spatial match (the reporter doesn't need an alert about their own report)
         matching_prefs = await alert_repo.find_spatially_matching_preferences(
             incident_lat=incident.public_lat,
             incident_lon=incident.public_lon,
+            exclude_user_id=incident.reporter_id,
         )
 
         eligible_user_ids = []

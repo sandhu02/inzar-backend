@@ -21,7 +21,10 @@ def get_test_engine():
         settings.TEST_DATABASE_URL,
         poolclass=NullPool,
         echo=False,
-        connect_args={"statement_cache_size": 0},
+        connect_args={
+            "statement_cache_size": 0,
+            **({"ssl": "require"} if settings.DATABASE_SSL else {}),
+        },
     )
 
 

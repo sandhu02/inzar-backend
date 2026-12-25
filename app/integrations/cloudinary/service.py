@@ -90,6 +90,8 @@ class CloudinaryService(BaseCloudinaryService):
                         "height": data.get("height"),
                         "bytes": data.get("bytes"),
                         "format": data.get("format"),
+                        # Dynamic-folder accounts: "asset_folder"; fixed: "folder".
+                        "asset_folder": data.get("asset_folder") or data.get("folder"),
                     }
                 elif res.status_code == 404:
                     return None
@@ -137,14 +139,15 @@ class FakeCloudinaryService(BaseCloudinaryService):
         self.deleted_assets: list[str] = []
 
     def generate_upload_signature(self, incident_id: uuid.UUID) -> dict[str, Any]:
-        public_id = f"inzar/incidents/{incident_id}/photo_{uuid.uuid4().hex[:12]}"
+        # Same shape as the real service: Cloudinary stores the asset as
+        # "<folder>/<public_id>".
         return {
             "upload_url": "https://api.cloudinary.com/v1_1/fake/image/upload",
             "api_key": "fake_key",
             "cloud_name": "fake",
             "timestamp": int(time.time()),
-            "folder": f"inzar/incidents/{incident_id}",
-            "public_id": public_id,
+            "folder": f"{settings.CLOUDINARY_UPLOAD_FOLDER}/{incident_id}",
+            "public_id": f"photo_{uuid.uuid4().hex[:12]}",
             "signature": "fake_signature",
         }
 
@@ -153,6 +156,7 @@ class FakeCloudinaryService(BaseCloudinaryService):
             return self.verified_assets[public_id]
         return {
             "public_id": public_id,
+            "asset_folder": public_id.rsplit("/", 1)[0] if "/" in public_id else None,
             "secure_url": f"https://res.cloudinary.com/fake/image/upload/{public_id}.jpg",
             "width": 1280,
             "height": 720,

@@ -26,14 +26,17 @@ class FakeEmailProvider(BaseEmailProvider):
         )
         return True
 
-    def get_last_token_for(self, email: str) -> str | None:
+    def get_last_code_for(self, email: str) -> str | None:
         for mail in reversed(self.sent_emails):
             if mail["to"] == email:
-                # Extract token from text: "token is: <token>"
+                # Extract the code from text: "Your Inzar code is: 123456"
                 for line in mail["text"].splitlines():
-                    if "token is:" in line:
-                        return line.split("token is:")[1].strip()
+                    if "code is:" in line:
+                        return line.split("code is:")[1].strip()
         return None
+
+    def count_sent_to(self, email: str) -> int:
+        return sum(1 for mail in self.sent_emails if mail["to"] == email)
 
 
 class FakeGoogleAuthVerifier(BaseGoogleAuthVerifier):

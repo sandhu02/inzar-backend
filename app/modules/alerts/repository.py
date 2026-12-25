@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.alerts.models import AlertPreference, DeviceToken, NotificationLog
+from app.modules.users.models import User
 
 
 class AlertRepository:
@@ -109,20 +110,44 @@ class AlertRepository:
         return token_map
 
     async def find_spatially_matching_preferences(
-        self, incident_lat: float, incident_lon: float
+        self,
+        incident_lat: float,
+        incident_lon: float,
+        exclude_user_id: uuid.UUID | None = None,
     ) -> list[AlertPreference]:
+        """Enabled alert areas that contain the incident, for active accounts only.
+
+        exclude_user_id is the reporter: they don't need an alert about their own
+        report."""
         incident_geom = func.ST_SetSRID(func.ST_MakePoint(incident_lon, incident_lat), 4326)
 
-        query = select(AlertPreference).where(
-            (AlertPreference.enabled.is_(True))
-            & func.ST_DWithin(
-                AlertPreference.center,
-                incident_geom,
-                AlertPreference.radius_km * 1000.0,
+        query = (
+            select(AlertPreference)
+            .join(User, User.id == AlertPreference.user_id)
+            .where(
+                (AlertPreference.enabled.is_(True))
+                & (User.deleted_at.is_(None))
+                & (User.is_suspended.is_(False))
+                & func.ST_DWithin(
+                    AlertPreference.center,
+                    incident_geom,
+                    AlertPreference.radius_km * 1000.0,
+                )
             )
         )
+        if exclude_user_id is not None:
+            query = query.where(AlertPreference.user_id != exclude_user_id)
         result = await self.session.execute(query)
         return list(result.scalars().all())
+
+    async def list_devices(self, user_id: uuid.UUID) -> list[tuple[str, datetime]]:
+        """(platform, last_seen_at) for each registered device."""
+        result = await self.session.execute(
+            select(DeviceToken.platform, DeviceToken.last_seen_at).where(
+                DeviceToken.user_id == user_id
+            )
+        )
+        return [(platform, last_seen) for platform, last_seen in result.all()]
 
     async def is_notified(self, user_id: uuid.UUID, incident_id: uuid.UUID, kind: str) -> bool:
         result = await self.session.execute(
@@ -162,9 +187,14 @@ class AlertRepository:
         return log
 
     async def get_users_notified_for_incident(self, incident_id: uuid.UUID) -> list[uuid.UUID]:
+        """Active accounts that got the original alert for this incident."""
         result = await self.session.execute(
-            select(func.distinct(NotificationLog.user_id)).where(
-                NotificationLog.incident_id == incident_id
+            select(func.distinct(NotificationLog.user_id))
+            .join(User, User.id == NotificationLog.user_id)
+            .where(
+                (NotificationLog.incident_id == incident_id)
+                & (NotificationLog.kind == "new")
+                & (User.deleted_at.is_(None))
             )
         )
         return list(result.scalars().all())

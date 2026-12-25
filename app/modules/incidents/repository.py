@@ -3,11 +3,20 @@ from datetime import UTC, datetime
 from typing import Any
 
 from geoalchemy2.elements import WKTElement
-from sqlalchemy import Numeric, func, select
+from sqlalchemy import Numeric, func, literal_column, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.modules.categories.models import Category
 from app.modules.incidents.models import Incident, IncidentFlag, IncidentMedia
+
+_ONE_MINUTE: Any = literal_column("interval '1 minute'")
+
+
+def _last_seen() -> Any:
+    """When the report was last known to be ongoing."""
+    return func.coalesce(Incident.last_confirmed_at, Incident.published_at, Incident.reported_at)
 
 
 class IncidentRepository:
@@ -63,6 +72,11 @@ class IncidentRepository:
         incident.updated_at = datetime.now(UTC)
         await self.session.flush()
         return incident
+
+    async def delete(self, incident: Incident) -> None:
+        """Remove the report; its media, flags and notification log go with it."""
+        await self.session.delete(incident)
+        await self.session.flush()
 
     async def create_media(
         self,
@@ -190,6 +204,7 @@ class IncidentRepository:
         center_lat: float,
         center_lon: float,
         radius_meters: float,
+        category_id: uuid.UUID | None = None,
         grid_size_deg: float = 0.05,
     ) -> list[dict[str, Any]]:
         """Cluster incidents on a spatial grid for low-zoom views."""
@@ -211,10 +226,13 @@ class IncidentRepository:
             .where(
                 (Incident.review_status == "published")
                 & (Incident.lifecycle_status.in_(["active", "stale"]))
+                & ((Incident.expires_at.is_(None)) | (Incident.expires_at > func.now()))
                 & func.ST_DWithin(Incident.location_public, center_geom, radius_meters)
             )
             .group_by(grid_lat, grid_lon)
         )
+        if category_id:
+            query = query.where(Incident.category_id == category_id)
 
         result = await self.session.execute(query)
         clusters = []
@@ -275,12 +293,74 @@ class IncidentRepository:
         )
         return result.scalar_one() or 0
 
-    async def get_expired_incidents(self, now: datetime) -> list[Incident]:
+    async def count_confirmers(self, incident_id: uuid.UUID) -> int:
+        """People who said they can see the incident too."""
+        return await self.count_flags_by_type(incident_id, "confirm")
+
+    async def list_user_flag_types(self, incident_id: uuid.UUID, user_id: uuid.UUID) -> list[str]:
         result = await self.session.execute(
-            select(Incident).where(
+            select(IncidentFlag.type).where(
+                (IncidentFlag.incident_id == incident_id) & (IncidentFlag.user_id == user_id)
+            )
+        )
+        return sorted(set(result.scalars().all()))
+
+    async def count_flags_by_user(self, user_id: uuid.UUID) -> int:
+        result = await self.session.execute(
+            select(func.count()).select_from(IncidentFlag).where(IncidentFlag.user_id == user_id)
+        )
+        return result.scalar_one() or 0
+
+    async def count_by_reporter(self, reporter_id: uuid.UUID) -> int:
+        result = await self.session.execute(
+            select(func.count()).select_from(Incident).where(Incident.reporter_id == reporter_id)
+        )
+        return result.scalar_one() or 0
+
+    async def expire_due(self, now: datetime) -> int:
+        """Published reports past their expiry time stop showing."""
+        result = await self.session.execute(
+            update(Incident)
+            .where(
                 (Incident.review_status == "published")
                 & (Incident.lifecycle_status.in_(["active", "stale"]))
                 & (Incident.expires_at <= now)
             )
+            .values(lifecycle_status="expired", updated_at=now)
+            .execution_options(synchronize_session=False)
         )
-        return list(result.scalars().all())
+        return _rowcount(result)
+
+    async def mark_stale(self, now: datetime) -> int:
+        """Active reports nobody has confirmed for the category's stale_after_minutes."""
+        result = await self.session.execute(
+            update(Incident)
+            .where(
+                (Incident.review_status == "published")
+                & (Incident.lifecycle_status == "active")
+                & (Incident.category_id == Category.id)
+                & (_last_seen() + _ONE_MINUTE * Category.stale_after_minutes < now)
+            )
+            .values(lifecycle_status="stale", updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        return _rowcount(result)
+
+    async def reactivate_confirmed(self, now: datetime) -> int:
+        """Stale reports that were confirmed again recently are active again."""
+        result = await self.session.execute(
+            update(Incident)
+            .where(
+                (Incident.review_status == "published")
+                & (Incident.lifecycle_status == "stale")
+                & (Incident.category_id == Category.id)
+                & (_last_seen() + _ONE_MINUTE * Category.stale_after_minutes >= now)
+            )
+            .values(lifecycle_status="active", updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        return _rowcount(result)
+
+
+def _rowcount(result: Any) -> int:
+    return result.rowcount if isinstance(result, CursorResult) else 0

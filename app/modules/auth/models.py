@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -62,10 +62,10 @@ class EmailToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=False,
         index=True,
     )
+    # HMAC of a 6-digit code. Not unique: two codes can collide, and codes are
+    # looked up by (user_id, purpose), never by hash.
     token_hash: Mapped[str] = mapped_column(
         String(64),
-        unique=True,
-        index=True,
         nullable=False,
     )
     expires_at: Mapped[datetime] = mapped_column(
@@ -75,4 +75,10 @@ class EmailToken(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     used_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
     )

@@ -10,20 +10,11 @@ This guide is the complete technical reference for Flutter frontend developers b
 - **Development**: `http://10.0.2.2:8000/api/v1` (Android Emulator) or `http://127.0.0.1:8000/api/v1` (iOS Simulator)
 - **Production**: `https://<your-render-domain>.onrender.com/api/v1`
 
-### 1.2 Universal Response Envelope
-Every `/api/v1/*` endpoint returns a standardized response envelope.
+### 1.2 Response Shapes
+Successful responses return the payload itself: an object or a list, exactly as the
+OpenAPI schema describes. The examples below show these payloads.
 
-#### Success Response Shape (`status: true`)
-```json
-{
-  "status": true,
-  "success": true,
-  "status_code": 200,
-  "data": { ... } // Or list: [ ... ]
-}
-```
-
-#### Error Response Shape (`status: false`)
+Every failed request (`status: false`) uses one error envelope:
 ```json
 {
   "status": false,
@@ -39,11 +30,14 @@ Every `/api/v1/*` endpoint returns a standardized response envelope.
 }
 ```
 
+A client may still accept a `{"status": true, "data": ...}` wrapper for safety, but the
+server does not send one.
+
 ---
 
 ## 2. Dart Envelope & Error Models
 
-Use this model in your network layer to parse all API responses:
+Use this model in your network layer to parse error responses (and, defensively, a wrapped success):
 
 ```dart
 class ApiResponse<T> {
@@ -221,7 +215,12 @@ final response = await apiClient.dio.post('/auth/google', data: {'id_token': idT
 ```
 
 ### 4.4 Email Verification (`POST /auth/verify-email`)
-- **Body**: `{ "token": "..." }`
+Signup emails a 6-digit code. The user types it into the app; there is no link.
+- **Body**: `{ "email": "user@example.com", "code": "123456" }`
+- **Response**: Same as login (tokens + user), so save the tokens and go straight to the map.
+- **Errors**: `400 invalid_code` (wrong, expired, used, or locked after 5 wrong attempts) and `422` for a code that isn't 6 digits.
+- **Resend**: `POST /auth/resend-verification` with `{ "email": "..." }`. The server sends at most one code per 60 seconds (5 per hour) and always answers 200, so show a 60-second countdown on the resend button. A new code invalidates the previous one.
+- **Password reset** uses the same codes: `POST /auth/forgot-password` `{ "email" }`, then `POST /auth/reset-password` `{ "email", "code", "new_password" }`.
 
 ---
 
@@ -234,44 +233,38 @@ When the app boots, fetch:
 ### 5.1 App Config (`GET /config`)
 ```json
 {
-  "status": true,
-  "data": {
-    "max_search_radius_km": 50,
-    "allowed_radius_options_km": [1, 3, 5, 10, 25, 50],
-    "max_description_length": 1000,
-    "fuzz_distance_m": 200
-  }
+  "max_search_radius_km": 50,
+  "allowed_radius_options_km": [1, 3, 5, 10, 25, 50],
+  "max_description_length": 1000,
+  "fuzz_distance_m": 200
 }
 ```
 
 ### 5.2 Categories (`GET /categories`)
 Only active categories are returned, ordered by display `sort_order`:
 ```json
-{
-  "status": true,
-  "data": [
-    {
-      "id": "d13e3872-...",
-      "slug": "fire",
-      "name": "Fire",
-      "icon_key": "flame",
-      "color_hex": "#EF4444",
-      "sort_order": 1,
-      "urgency": "high",
-      "safety_note": "Keep a safe distance and do not obstruct emergency responders."
-    },
-    {
-      "id": "a42b1093-...",
-      "slug": "accident",
-      "name": "Traffic Accident",
-      "icon_key": "car-crash",
-      "color_hex": "#F97316",
-      "sort_order": 2,
-      "urgency": "routine",
-      "safety_note": "Do not stop on active highways. Watch for oncoming traffic."
-    }
-  ]
-}
+[
+  {
+    "id": "d13e3872-...",
+    "slug": "fire",
+    "name": "Fire",
+    "icon_key": "flame",
+    "color_hex": "#EF4444",
+    "sort_order": 1,
+    "urgency": "high",
+    "safety_note": "Keep a safe distance and do not obstruct emergency responders."
+  },
+  {
+    "id": "a42b1093-...",
+    "slug": "accident",
+    "name": "Traffic Accident",
+    "icon_key": "car-crash",
+    "color_hex": "#F97316",
+    "sort_order": 2,
+    "urgency": "routine",
+    "safety_note": "Do not stop on active highways. Watch for oncoming traffic."
+  }
+]
 ```
 
 ---
@@ -284,24 +277,21 @@ When user is browsing around their current location:
 
 #### Response Item Shape:
 ```json
-{
-  "status": true,
-  "data": [
-    {
-      "id": "incident-uuid",
-      "category_id": "category-uuid",
-      "title": "Flooding on Main St",
-      "latitude": 37.7758,
-      "longitude": -122.4182,
-      "place_label": "Financial District",
-      "urgency": "high",
-      "age_minutes": 24,
-      "distance_m": 350.5,
-      "verification_label": "community_corroborated",
-      "media_thumbnail_url": "https://res.cloudinary.com/.../photo.jpg"
-    }
-  ]
-}
+[
+  {
+    "id": "incident-uuid",
+    "category_id": "category-uuid",
+    "title": "Flooding on Main St",
+    "latitude": 37.7758,
+    "longitude": -122.4182,
+    "place_label": "Financial District",
+    "urgency": "high",
+    "age_minutes": 24,
+    "distance_m": 350.5,
+    "verification_label": "community_corroborated",
+    "media_thumbnail_url": "https://res.cloudinary.com/.../photo.jpg"
+  }
+]
 ```
 
 ### 6.2 Querying Incidents by Viewport Bounding Box
@@ -312,17 +302,14 @@ When user drags or zooms the Google Map:
 When zoom level < 11:
 - `GET /incidents?lat=...&lon=...&radius_km=25&clustered=true`
 ```json
-{
-  "status": true,
-  "data": [
-    {
-      "cluster_id": "37.75_-122.4",
-      "latitude": 37.75,
-      "longitude": -122.4,
-      "count": 14
-    }
-  ]
-}
+[
+  {
+    "cluster_id": "37.75_-122.4",
+    "latitude": 37.75,
+    "longitude": -122.4,
+    "count": 14
+  }
+]
 ```
 
 ---
@@ -378,18 +365,15 @@ final XFile? photo = await picker.pickImage(
 - **Response**:
   ```json
   {
-    "status": true,
-    "data": {
-      "incident_id": "7a3f81e2-...",
-      "review_status": "awaiting_media",
-      "upload_params": {
-        "upload_url": "https://api.cloudinary.com/v1_1/inzar/image/upload",
-        "api_key": "123456789012345",
-        "timestamp": 1730001234,
-        "folder": "inzar/incidents/7a3f81e2-...",
-        "public_id": "photo_a9b1c2d3e4f5",
-        "signature": "3b4f...a89c"
-      }
+    "incident_id": "7a3f81e2-...",
+    "review_status": "awaiting_media",
+    "upload_params": {
+      "upload_url": "https://api.cloudinary.com/v1_1/inzar/image/upload",
+      "api_key": "123456789012345",
+      "timestamp": 1730001234,
+      "folder": "inzar/incidents/7a3f81e2-...",
+      "public_id": "photo_a9b1c2d3e4f5",
+      "signature": "3b4f...a89c"
     }
   }
   ```
@@ -436,12 +420,9 @@ Once Cloudinary responds with 200 OK:
 - **Response**:
   ```json
   {
-    "status": true,
-    "data": {
-      "incident_id": "7a3f81e2-...",
-      "review_status": "checking",
-      "media_id": "uuid"
-    }
+    "incident_id": "7a3f81e2-...",
+    "review_status": "checking",
+    "media_id": "uuid"
   }
   ```
 
@@ -449,15 +430,12 @@ Once Cloudinary responds with 200 OK:
 Poll every 2 seconds (up to 15 seconds) or when entering report view:
 ```json
 {
-  "status": true,
-  "data": {
-    "id": "7a3f81e2-...",
-    "review_status": "published", // or "needs_review", "rejected"
-    "review_reason": null,
-    "verification_label": "none",
-    "lifecycle_status": "active",
-    "published_at": "2026-10-30T10:05:00Z"
-  }
+  "id": "7a3f81e2-...",
+  "review_status": "published", // or "needs_review", "rejected"
+  "review_reason": null,
+  "verification_label": "none",
+  "lifecycle_status": "active",
+  "published_at": "2026-10-30T10:05:00Z"
 }
 ```
 
@@ -471,45 +449,72 @@ Poll every 2 seconds (up to 15 seconds) or when entering report view:
 - **Privacy Assurance**: The backend **never** returns reporter ID, name, email, or exact coordinates.
 ```json
 {
-  "status": true,
-  "data": {
-    "id": "7a3f81e2-...",
-    "category_id": "d13e3872-...",
-    "title": "Large structure fire visible near port",
-    "description": "Thick black smoke and two fire engines arriving.",
-    "latitude": 37.7824, // Deterministically fuzzed (~200m)
-    "longitude": -122.4031,
-    "place_label": "Pier 39",
-    "review_status": "published",
-    "verification_label": "community_corroborated",
-    "lifecycle_status": "active",
-    "reported_at": "2026-10-30T10:00:00Z",
-    "published_at": "2026-10-30T10:01:00Z",
-    "last_confirmed_at": "2026-10-30T10:20:00Z",
-    "resolved_at": null,
-    "age_minutes": 25,
-    "distance_m": 420.0,
-    "media_url": "https://res.cloudinary.com/.../photo.jpg"
-  }
+  "id": "7a3f81e2-...",
+  "category_id": "d13e3872-...",
+  "title": "Large structure fire visible near port",
+  "description": "Thick black smoke and two fire engines arriving.",
+  "latitude": 37.7824, // Deterministically fuzzed (~200m)
+  "longitude": -122.4031,
+  "place_label": "Pier 39",
+  "review_status": "published",
+  "verification_label": "community_corroborated",
+  "lifecycle_status": "active",
+  "reported_at": "2026-10-30T10:00:00Z",
+  "published_at": "2026-10-30T10:01:00Z",
+  "last_confirmed_at": "2026-10-30T10:20:00Z",
+  "resolved_at": null,
+  "age_minutes": 25,
+  "distance_m": 420.0,
+  "media_url": "https://res.cloudinary.com/.../photo.jpg",
+  "category_slug": "fire",
+  "confirm_count": 3,
+  "is_mine": false,         // true when the signed-in viewer reported it
+  "my_flags": ["confirm"],  // flag types this viewer already sent
+  "review_reason": null     // only for the reporter and moderators
 }
 ```
+- Send the access token when signed in: the reporter can open their own report in any
+  state (to see why it is under review or was not approved). Everyone else gets `404`
+  for unpublished reports and `410` for expired ones.
 
 ### 8.2 Community Flagging (`POST /incidents/{id}/flags`)
-Users can flag an incident with one of three types:
+Signed-in users who did not report the incident can send one flag of each type on a
+live report:
+- `confirm`: "I see it too". Keeps the report active and extends its expiry; enough
+  confirmations (global `corroboration_threshold`, default 2) mark it
+  `community_corroborated`.
 - `incorrect`: Information is inaccurate.
 - `abuse`: Inappropriate content or spam (reaching threshold automatically hides report back to review queue).
 - `resolved`: Community member reporting that incident is cleared (reaching threshold resolves report).
 ```json
 {
-  "type": "resolved", // "incorrect" | "abuse" | "resolved"
-  "note": "Fire department has extinguished the flames."
+  "type": "confirm", // "confirm" | "incorrect" | "abuse" | "resolved"
+  "note": "Still burning, two engines on site."
 }
 ```
+The response carries the report's new `verification_label`, `lifecycle_status` and
+`confirm_count`. Errors: `409` (already sent), `400 cannot_flag_own_report`,
+`400 incident_not_active`.
 
 ### 8.3 Reporter Resolution (`POST /incidents/{id}/resolve`)
 When the original reporter wants to mark their incident cleared:
 - **Endpoint**: `POST /api/v1/incidents/{id}/resolve`
 - **Body**: `{}` (Empty)
+- Repeating it is harmless. People who were alerted get a "resolved" push.
+
+### 8.4 Upload Retry (`POST /incidents/{id}/media/upload-params`)
+If the photo could not be sent (no network, app closed) the report stays in
+`awaiting_media`. Ask for fresh signed parameters, upload again, then confirm. Returns
+`409 photo_not_expected` once the photo has arrived.
+
+### 8.5 Resubmitting a Rejected Report (`POST /incidents/{id}/resubmit`)
+Optional `category_id`, `title` and `description`; returns new upload parameters and puts
+the report back in `awaiting_media`.
+
+### 8.6 Deleting a Report That Never Went Live (`DELETE /incidents/{id}`)
+The reporter can discard a report in `awaiting_media` or `rejected`; the photo goes with
+it. Returns `204`, or `409 incident_not_deletable` once the report is live (or being
+checked). Remove it from the local list after a `204`.
 
 ---
 

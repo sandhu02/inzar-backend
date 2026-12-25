@@ -28,15 +28,18 @@ Set the following secrets in the Render Dashboard:
 
 | Variable | Description |
 |---|---|
-| `DATABASE_URL` | Neon pooled connection string with `postgresql+asyncpg://` |
-| `DATABASE_URL_DIRECT` | Neon direct connection string with `postgresql+asyncpg://` |
+| `DATABASE_URL` | Neon pooled connection string (`production` branch); Neon's `postgresql://...?sslmode=require` form is accepted as-is |
+| `DATABASE_URL_DIRECT` | Neon direct connection string (`production` branch); same format rules |
 | `DATABASE_SSL` | `true` |
 | `SECRET_KEY` | At least 32-character random cryptographic secret |
 | `CORS_ORIGINS` | Web admin URL (e.g. `https://admin.inzar.app`) |
 | `CLOUDINARY_CLOUD_NAME` | Cloudinary account cloud name |
 | `CLOUDINARY_API_KEY` | Cloudinary API key |
 | `CLOUDINARY_API_SECRET` | Cloudinary API secret |
-| `RESEND_API_KEY` | Resend API key for transactional emails |
+| `EMAIL_PROVIDER` | `smtp` (e.g. Gmail) or `resend` |
+| `EMAIL_FROM` | Sender, e.g. `Inzar <you@gmail.com>` for Gmail SMTP |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | SMTP login; for Gmail, the address and a 16-letter app password. Render's free tier blocks outbound SMTP, so use a paid instance or Resend |
+| `RESEND_API_KEY` | Resend API key for transactional emails (when `EMAIL_PROVIDER=resend`) |
 | `FCM_PROJECT_ID` | Firebase project ID |
 | `FCM_SERVICE_ACCOUNT_JSON` | Firebase service account credentials JSON string |
 

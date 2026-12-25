@@ -1,10 +1,16 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.modules.alerts.models import AlertPreference, DeviceToken
+from app.modules.auth.models import EmailToken, RefreshToken
 from app.modules.users.models import User
+
+# Deleted accounts keep their row (reports point at it) but lose every personal
+# detail. The address is unique per user and never receives mail.
+DELETED_EMAIL_DOMAIN = "deleted.inzar.app"
 
 
 class UserRepository:
@@ -58,5 +64,26 @@ class UserRepository:
         return user
 
     async def soft_delete(self, user: User) -> None:
-        user.deleted_at = datetime.now(UTC)
+        """Delete the account: end every session, drop alert settings, devices and
+        pending codes, and strip personal details from the row.
+
+        Freeing the email and Google identity lets the person sign up again later
+        instead of hitting a unique-constraint error."""
+        now = datetime.now(UTC)
+        await self.session.execute(
+            update(RefreshToken)
+            .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await self.session.execute(delete(EmailToken).where(EmailToken.user_id == user.id))
+        await self.session.execute(delete(DeviceToken).where(DeviceToken.user_id == user.id))
+        await self.session.execute(
+            delete(AlertPreference).where(AlertPreference.user_id == user.id)
+        )
+
+        user.email = f"deleted-{user.id.hex}@{DELETED_EMAIL_DOMAIN}"
+        user.password_hash = None
+        user.display_name = None
+        user.google_sub = None
+        user.deleted_at = now
         await self.session.flush()
